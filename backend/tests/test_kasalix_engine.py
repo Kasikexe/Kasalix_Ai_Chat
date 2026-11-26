@@ -51,7 +51,12 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
             return httpx.Response(202, json=state)
         assert request.url.path == "/v1/chat/completions"
         assert len(body["requestId"]) == 32 and body["model"] == model["id"]
-        assert body["messages"][-1]["content"] == "Follow-up"
+        assert body["messages"] == [
+            {"role": "system", "content": "Workspace context\n\nAgent rules\n\nNext action reminder"},
+            {"role": "user", "content": "First turn"},
+            {"role": "assistant", "content": "Previous reply"},
+            {"role": "user", "content": "Follow-up"},
+        ]
         assert body["max_tokens"] == 1023 and body["temperature"] == 0.2
         assert "tools" not in body and body["chat_template_kwargs"]["enable_thinking"]
         stream = (
@@ -70,10 +75,17 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
     chunks, thinking = [], []
     opts = StreamOptions(temperature=0.2, max_tokens=3000, think=True, on_thinking=thinking.append,
                          api_key="cloud-secret", base_url="https://example.invalid")
-    result = await stream_chat_with_tools(model["id"], [{"role": "user", "content": "First turn"},
-                                                         {"role": "user", "content": "Follow-up"}],
-                                          [{"type": "function"}], chunks.append, opts)
+    messages = [
+        {"role": "system", "content": "Workspace context"},
+        {"role": "system", "content": "Agent rules"},
+        {"role": "user", "content": "First turn"},
+        {"role": "assistant", "content": "Previous reply"},
+        {"role": "user", "content": "Follow-up"},
+        {"role": "system", "content": "Next action reminder"},
+    ]
+    result = await stream_chat_with_tools(model["id"], messages, [{"type": "function"}], chunks.append, opts)
     assert chunks == ["answer"] and thinking == ["thinking"]
+    assert messages[-1] == {"role": "system", "content": "Next action reminder"}
     assert result["finishReason"] == "length" and result["tokensPerSecond"] == 20
     assert calls[-1] == "/v1/chat/completions"
 

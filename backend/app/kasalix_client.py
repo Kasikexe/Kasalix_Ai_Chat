@@ -99,9 +99,17 @@ async def get_models() -> list[dict]:
 
 
 def _messages(messages: list[dict], vision: bool) -> list[dict]:
+    # GGUF templates such as MiniCPM accept a single leading system message.
+    # Koding adds context and action reminders throughout its internal history.
+    # Merge those instructions here without changing the saved conversation.
+    instructions = []
     result = []
     for message in messages:
         role, content = message["role"], message["content"]
+        if role == "system" and isinstance(content, str):
+            if content:
+                instructions.append(content)
+            continue
         if role == "tool" or message.get("tool_calls"):
             raise EngineError("Native tool calls are not enabled for this engine model.")
         if images := message.get("images"):
@@ -114,7 +122,7 @@ def _messages(messages: list[dict], vision: bool) -> list[dict]:
                     raise EngineError("Kasalix AI Engine accepts PNG and JPEG images.")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image}"}})
         result.append({"role": role, "content": content})
-    return result
+    return ([{"role": "system", "content": "\n\n".join(instructions)}] if instructions else []) + result
 
 
 async def _ready(client: httpx.AsyncClient, state: dict, model: str, context: int, vision: bool) -> dict:
