@@ -107,6 +107,10 @@ async def _shutdown_agent_resources() -> None:
 
 
 async def _probe_task() -> None:
+    from .config import uses_kasalix_engine
+
+    if uses_kasalix_engine():
+        return
     try:
         await probe_all_models()
     except Exception:  # noqa: BLE001

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 
+from .config import uses_kasalix_engine
 from .settings_store import read_settings_cached
 
 ASSIGNMENT_KEYS = ["chat", "chat_thinking", "code", "vision", "extraction", "search"]
@@ -81,9 +82,35 @@ ENV_MAP = {
 }
 
 
+async def get_kasalix_assignments(settings: dict) -> dict[str, str]:
+    from .kasalix_client import EngineError, get_models
+
+    saved = settings.get("kasalixModelAssignments")
+    if not isinstance(saved, dict):
+        saved = {}
+    try:
+        models = await get_models()
+    except EngineError:
+        models = []
+    names = {model["name"] for model in models}
+    vision_names = {model["name"] for model in models if model.get("supportsImages")}
+    chat = saved.get("chat")
+    default = chat if isinstance(chat, str) and chat in names else models[0]["name"] if models else ""
+    vision = next((model["name"] for model in models if model.get("supportsImages")), "")
+    assignments = {}
+    for category in ASSIGNMENT_KEYS:
+        model = saved.get(category)
+        available = vision_names if category == "vision" else names
+        assignments[category] = (model if isinstance(model, str) and (not model or model in available)
+                                 else vision if category == "vision" else default)
+    return assignments
+
+
 async def get_model_assignment(category: str) -> str:
     """Get the assigned model for a category (settings > env > default)."""
     settings = read_settings_cached()
+    if uses_kasalix_engine():
+        return (await get_kasalix_assignments(settings)).get(category, "")
     ma = settings.get("modelAssignments")
     # An EXPLICIT value wins — even an empty string ("none" for that category).
     if isinstance(ma, dict) and isinstance(ma.get(category), str):

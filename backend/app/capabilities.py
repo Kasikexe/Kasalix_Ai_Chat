@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from .config import get_data_dir, ollama_base_url
+from .config import get_data_dir, ollama_base_url, uses_kasalix_engine
 from .logger import error as log_error, info as log_info
 
 # v4: adds "vision" capability (raw-image preview screenshots). Old cache
@@ -310,6 +310,8 @@ def _fallback_thinking(model: str) -> bool:
 
 
 async def get_model_capabilities(model: str) -> dict[str, bool]:
+    if uses_kasalix_engine():
+        return {"thinking": _fallback_thinking(model), "tools": False}
     cached = _caps_cache.get(model)
     if cached:
         return cached
@@ -385,6 +387,8 @@ async def supports_thinking_fast(model: str) -> bool:
     """Cached or name-fallback only — NEVER blocks on a probe. Used by
     /api/models so listing models stays instant; a background probe fills
     the cache for next time."""
+    if uses_kasalix_engine():
+        return _fallback_thinking(model)
     await load_cache()
     cached = _caps_cache.get(model)
     if cached:

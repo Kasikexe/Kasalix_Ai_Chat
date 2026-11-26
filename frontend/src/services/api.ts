@@ -135,6 +135,9 @@ export const MODEL_ASSIGNMENT_ICONS: Record<keyof ModelAssignments, string> = {
 export interface AppSettings {
   hiddenModels: string[];
   modelAssignments?: Record<string, string>;
+  kasalixModelAssignments?: Record<string, string>;
+  effectiveModelAssignments?: Record<string, string>;
+  localEngine?: 'kasalix';
   cloudModelAssignments?: Record<string, string>;
   updatedAt: number;
 }
@@ -422,7 +425,7 @@ export const api = {
     );
   },
 
-  async saveSettings(payload: { hiddenModels?: string[]; modelAssignments?: Record<string, string>; cloudModelAssignments?: Record<string, string> }): Promise<AppSettings> {
+  async saveSettings(payload: Pick<Partial<AppSettings>, 'hiddenModels' | 'modelAssignments' | 'kasalixModelAssignments' | 'cloudModelAssignments'>): Promise<AppSettings> {
     return handleResponse<AppSettings>(
       await fetch(`${API_BASE}/settings`, authedFetch(`${API_BASE}/settings`, {
         method: 'PUT',

@@ -16,7 +16,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..config import ollama_base_url
+from ..config import ollama_base_url, uses_kasalix_engine
 from ..deps import admin_authenticated
 from ..logger import info as log_info, warn as log_warn
 from ..settings_store import (
@@ -532,6 +532,8 @@ async def restart_ollama(
     keep_alive: str = "",
 ) -> dict[str, Any]:
     global _restarting, _owned_by_us
+    if uses_kasalix_engine():
+        return {"success": False, "error": "Ollama is inactive for this server session."}
     if _restarting:
         return {
             "success": False,

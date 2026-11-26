@@ -25,7 +25,13 @@ router = APIRouter()
 
 @router.get("")
 async def get_settings() -> dict:
-    return await load_settings()
+    from ..config import uses_kasalix_engine
+    from ..model_assignments import get_kasalix_assignments
+
+    settings = await load_settings()
+    if uses_kasalix_engine():
+        return {**settings, "localEngine": "kasalix", "effectiveModelAssignments": await get_kasalix_assignments(settings)}
+    return settings
 
 
 @router.get("/auth")
@@ -55,6 +61,7 @@ async def update_settings(request: Request) -> dict:
         for key in (
             "hiddenModels",
             "modelAssignments",
+            "kasalixModelAssignments",
             "cloudMode",
             "cloudApiKey",
             "cloudEndpoint",

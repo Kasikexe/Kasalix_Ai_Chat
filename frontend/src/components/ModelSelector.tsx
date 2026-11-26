@@ -67,7 +67,7 @@ export function ModelSelector({ models, selected, onChange, getModelStatus }: Pr
  currentStatus === 'hidden' ? 'text-[#b8966a]' : 'text-[#c44]'
  }`}
  />
- <span className="font-medium truncate">{current?.name || selected || 'Select'}</span>
+ <span className="font-medium truncate">{current?.label || current?.name || selected || 'Select'}</span>
  <ChevronDown size={14} className={`flex-shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
  </button>
 
@@ -100,7 +100,7 @@ export function ModelSelector({ models, selected, onChange, getModelStatus }: Pr
  <div className="flex items-center gap-2">
  <span className={info.textCls}>{info.icon}</span>
  <span className={`font-medium truncate ${!info.clickable ? 'text-gray-400' : 'text-white'}`}>
- {m.name}
+ {m.label || m.name}
  </span>
  {isCurrent && <span className="ml-auto text-xs text-[#7b9fc6]">current</span>}
  </div>

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..capabilities import list_tool_use_tests, supports_thinking_fast, test_model_tool_use
+from ..config import uses_kasalix_engine
 from ..deps import session_authenticated
 from ..model_assignments import MODEL_USAGE_DESCRIPTIONS, get_resolved_model
 from ..ollama_client import get_models
@@ -18,13 +19,15 @@ router = APIRouter()
 async def tool_tests(request: Request) -> dict:
     if not session_authenticated(request):
         return JSONResponse({"error": "Authentication required"}, status_code=401)
-    return {"tests": await list_tool_use_tests()}
+    return {"tests": [] if uses_kasalix_engine() else await list_tool_use_tests()}
 
 
 @router.post("/tool-test")
 async def tool_test(request: Request) -> dict:
     if not session_authenticated(request):
         return JSONResponse({"error": "Authentication required"}, status_code=401)
+    if uses_kasalix_engine():
+        return JSONResponse({"error": "Native tool tests are available for Ollama models."}, status_code=409)
     try:
         body = await request.json()
     except ValueError:

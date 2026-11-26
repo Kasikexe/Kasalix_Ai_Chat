@@ -83,6 +83,10 @@ def invalidate_settings_cache() -> None:
 
 async def get_cloud_settings() -> dict[str, str]:
     """Cloud routing settings — used by the pipeline and health checks."""
+    from .config import uses_kasalix_engine
+
+    if uses_kasalix_engine():
+        return {"cloudMode": "local", "cloudApiKey": "", "cloudEndpoint": ""}
     parsed = read_settings_cached()
     return {
         "cloudMode": parsed.get("cloudMode") or "auto",

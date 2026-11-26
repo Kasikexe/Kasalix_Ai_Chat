@@ -70,6 +70,9 @@ export interface Conversation {
 
 export interface OllamaModel {
   name: string;
+  label?: string;
+  provider?: 'kasalix';
+  supportsImages?: boolean;
   size?: number;
   modified_at?: string;
   digest?: string;

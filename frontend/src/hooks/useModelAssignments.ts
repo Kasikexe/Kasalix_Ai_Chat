@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, MODEL_ASSIGNMENT_KEYS, MODEL_ASSIGNMENT_LABELS, MODEL_ASSIGNMENT_ICONS } from '../services/api';
-import type { ModelAssignments, OllamaModel } from '../types';
+import type { ModelAssignments } from '../types';
 
 const DEFAULT_ASSIGNMENTS: ModelAssignments = {
   chat: 'qwen3:4b',
@@ -19,14 +19,20 @@ export function useModelAssignments() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isAuthed, setIsAuthed] = useState(false);
+  const [isKasalix, setIsKasalix] = useState(false);
 
   // Load assignments from backend
   const refresh = useCallback(async () => {
     try {
       const settings = await api.getSettings();
-      if (settings.modelAssignments) {
-        setAssignments((prev) => {
-          const merged = { ...prev };
+      const useKasalix = settings.localEngine === 'kasalix';
+      setIsKasalix(useKasalix);
+      if (useKasalix) {
+        setAssignments({ chat: '', chat_thinking: '', code: '', vision: '', extraction: '', search: '', ...settings.effectiveModelAssignments });
+      } else {
+        setAssignments(() => {
+          const merged = { ...DEFAULT_ASSIGNMENTS };
+          if (!settings.modelAssignments) return merged;
           for (const key of MODEL_ASSIGNMENT_KEYS) {
             if (settings.modelAssignments![key]) {
               merged[key] = settings.modelAssignments![key];
@@ -44,9 +50,7 @@ export function useModelAssignments() {
           return merged;
         });
       }
-      if (settings.cloudModelAssignments) {
-        setCloudAssignments(settings.cloudModelAssignments);
-      }
+      setCloudAssignments(useKasalix ? {} : settings.cloudModelAssignments ?? {});
       const authed = await api.isAuthenticated();
       setIsAuthed(authed);
     } catch (e) {
@@ -95,8 +99,10 @@ export function useModelAssignments() {
       setSaving(true);
       try {
         const next = { ...assignments, [key]: modelName };
-        const result = await api.saveSettings({ modelAssignments: next });
-        if (result.modelAssignments) {
+        const result = await api.saveSettings(isKasalix ? { kasalixModelAssignments: next } : { modelAssignments: next });
+        if (isKasalix) {
+          await refresh();
+        } else if (result.modelAssignments) {
           setAssignments((prev) => ({ ...prev, ...result.modelAssignments }));
         } else {
           setAssignments(next);
@@ -107,7 +113,7 @@ export function useModelAssignments() {
         setSaving(false);
       }
     },
-    [assignments, isAuthed]
+    [assignments, isAuthed, isKasalix, refresh]
   );
 
   // Save all assignments at once
@@ -116,8 +122,10 @@ export function useModelAssignments() {
       if (!isAuthed) return false;
       setSaving(true);
       try {
-        const result = await api.saveSettings({ modelAssignments: next });
-        if (result.modelAssignments) {
+      const result = await api.saveSettings(isKasalix ? { kasalixModelAssignments: next } : { modelAssignments: next });
+      if (isKasalix) {
+        await refresh();
+      } else if (result.modelAssignments) {
           setAssignments((prev) => ({ ...prev, ...result.modelAssignments }));
         } else {
           setAssignments(next);
@@ -130,7 +138,7 @@ export function useModelAssignments() {
         setSaving(false);
       }
     },
-    [isAuthed]
+    [isAuthed, isKasalix, refresh]
   );
 
   // Get the resolved model for a category — picks cloud if a cloud model is configured

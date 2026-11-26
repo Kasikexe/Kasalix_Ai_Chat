@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -22,7 +23,8 @@ from .capabilities import (
     supports_thinking,
     supports_tools,
 )
-from .config import get_data_dir, ollama_base_url
+from .config import get_data_dir, ollama_base_url, uses_kasalix_engine
+from . import kasalix_client
 from .logger import error as log_error, info as log_info, warn as log_warn
 from .models import Message, ToolLoopMessage
 
@@ -71,6 +73,8 @@ _model_cache: tuple[list[dict[str, Any]], float] | None = None
 
 
 async def get_models() -> list[dict[str, Any]]:
+    if uses_kasalix_engine():
+        return await kasalix_client.get_models()
     global _model_cache
     if _model_cache and time.time() * 1000 - _model_cache[1] < MODEL_CACHE_TTL * 1000:
         return _model_cache[0]
@@ -200,6 +204,16 @@ def _build_options(opts: StreamOptions, body: dict[str, Any]) -> None:
 
 class OllamaError(Exception):
     """Ollama API error — message matches the TS `Ollama error (status): text`."""
+
+
+async def _kasalix_chat(model, messages, on_chunk, opts):
+    try:
+        raw_context = os.environ.get("KASALIX_ENGINE_CONTEXT", "4096")
+        context = int(raw_context) if re.fullmatch(r"[0-9]{1,6}", raw_context) else 4096
+        return await kasalix_client.generate(model, convert_messages_for_ollama(messages), on_chunk, opts,
+                                             min(131072, max(512, context)))
+    except kasalix_client.EngineError as error:
+        raise OllamaError(str(error)) from error
 
 
 def _unsupported_tools_error(message: str) -> bool:
@@ -445,6 +459,11 @@ async def stream_chat(
     """Stream a chat completion; forwards chunks to on_chunk. Returns nothing,
     matching the TS signature (thinking goes to on_thinking)."""
     opts = options or StreamOptions()
+    if uses_kasalix_engine():
+        result = await _kasalix_chat(model, messages, on_chunk, opts)
+        if result["finishReason"] == "length":
+            on_chunk("\n\n_The engine reached its output limit._")
+        return
     body: dict[str, Any] = {
         "model": model,
         "messages": convert_messages_for_ollama(messages),
@@ -484,6 +503,8 @@ async def stream_chat_with_tools(
 ) -> dict[str, Any]:
     """One round of model-driven tool calling. Returns {content, toolCalls}."""
     opts = options or StreamOptions()
+    if uses_kasalix_engine():
+        return await _kasalix_chat(model, messages, on_chunk, opts)
     body: dict[str, Any] = {
         "model": model,
         "messages": convert_messages_for_ollama(messages),
@@ -543,6 +564,8 @@ async def chat(
 ) -> str:
     """Non-streaming chat — full response at once (fast for titles etc.)."""
     opts = options or StreamOptions()
+    if uses_kasalix_engine():
+        return (await _kasalix_chat(model, messages, None, opts))["content"]
     body: dict[str, Any] = {
         "model": model,
         "messages": convert_messages_for_ollama(messages),

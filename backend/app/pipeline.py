@@ -19,6 +19,7 @@ import httpx
 from .ai_rules import with_ai_rules
 from .attachments import image_data_urls, strip_image_markers
 from .cloud_auth import verify_cloud_key
+from .config import uses_kasalix_engine
 from .content_guard import DANGEROUS_REPLY, find_dangerous_request
 from .imagegen import sanitize_svg, save_artwork
 from .logger import error as log_error, info as log_info, warn as log_warn
@@ -886,6 +887,8 @@ async def model_installed_locally(name: str) -> bool:
         installed = {m.get("name") or "" for m in await get_models()}
     except Exception:  # noqa: BLE001
         return True
+    if uses_kasalix_engine():
+        return name in installed
     base = name.split(":")[0]
     return name in installed or any(n.split(":")[0] == base for n in installed)
 
@@ -1013,6 +1016,8 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
             # Honor the model picked in the client; the assignment is only
             # used when the request didn't carry one.
             model = requested_model or resolved_chat["model"]
+            if uses_kasalix_engine() and model != resolved_chat["model"] and not await model_installed_locally(model):
+                model = resolved_chat["model"]
             log_info(
                 f"[pipeline] Chat model resolved to local: {model}"
                 + ("" if model == requested_model else " (assignment fallback)" if model == resolved_chat["model"] else "")

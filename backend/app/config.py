@@ -65,6 +65,10 @@ def ollama_base_url() -> str:
     return os.environ.get("OLLAMA_URL") or "http://localhost:11434"
 
 
+def uses_kasalix_engine() -> bool:
+    return os.environ.get("KASALIX_LOCAL_ENGINE") == "kasalix"
+
+
 def github_repo() -> str:
     return os.environ.get("GITHUB_REPO") or "Kasikexe/Kasalix"
 
