@@ -20,6 +20,7 @@
     },
     "files": [
       "main.cjs",
+      "kasalix-engine.cjs",
       "preload.cjs",
       "public/**/*"
     ],

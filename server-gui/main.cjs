@@ -5,6 +5,7 @@ const os = require('os');
 const { spawn, exec, execSync } = require('child_process');
 const net = require('net');
 const { pipeline } = require('node:stream/promises');
+const { makeEngineManager } = require('./kasalix-engine.cjs');
 
 // ─── Paths (resolved at runtime) ─────────────────────────────────
 // Resources resolve to: packaged → process.resourcesPath, dev → project root
@@ -93,7 +94,10 @@ const GITHUB_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
 
 let mainWindow = null;
 let serverProcess = null;
+let serverStarting = false;
 let statsInterval = null;
+let activeEngine = 'ollama';
+let engineManager;
 
 // Track how the backend is currently running (HTTPS vs HTTP, port) so
 // the auth IPC handlers can talk to it with the correct protocol.
@@ -399,7 +403,7 @@ function resolveBackendCommand() {
 }
 
 // ─── Server Management ───────────────────────────────────────────
-async function startServer(httpMode) {
+async function startServer(httpMode, context) {
   if (serverProcess) {
     return { success: false, error: 'Server already running' };
   }
@@ -513,6 +517,8 @@ async function startServer(httpMode) {
     // Stable data locations — see the DATA_DIR note above
     DATA_DIR,
     GENERATED_IMAGES_DIR,
+    KASALIX_LOCAL_ENGINE: activeEngine,
+    KASALIX_ENGINE_CONTEXT: String(Number.isInteger(context) && context >= 512 && context <= 131072 ? context : 4096),
   };
 
   // Add SSL cert paths if using HTTPS
@@ -746,6 +752,25 @@ async function downloadDockerDesktopInstaller() {
 
 // ─── IPC Handlers ────────────────────────────────────────────────
 function setupIPC() {
+  engineManager = makeEngineManager(app.getPath('userData'), electronNet);
+  const engineAction = (action) => async () => {
+    try { return await action(); }
+    catch (error) { return { success: false, error: error.message }; }
+  };
+  ipcMain.handle('engine-status', engineAction(engineManager.status));
+  ipcMain.handle('engine-release', engineAction(engineManager.updateInfo));
+  ipcMain.handle('engine-download', engineAction(() => engineManager.prepare(false)));
+  ipcMain.handle('engine-install', engineAction(() => engineManager.prepare(true)));
+  ipcMain.handle('engine-start', engineAction(() => activeEngine === 'kasalix'
+    ? engineManager.start() : { success: false, error: 'Select Kasalix AI Engine at startup first.' }));
+  ipcMain.handle('engine-select', (_event, engine) => {
+    if (((serverProcess || serverStarting) && engine !== activeEngine) || !['ollama', 'kasalix'].includes(engine)
+        || (engine === 'kasalix' && !engineManager.supported)) {
+      return { success: false, error: 'Choose an available engine before starting the server.' };
+    }
+    activeEngine = engine;
+    return { success: true };
+  });
   // External links (GitHub feedback) → system browser
   ipcMain.handle('open-external', async (_event, url) => {
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
@@ -754,8 +779,11 @@ function setupIPC() {
   });
 
   // Server control
-  ipcMain.handle('server-start', async (_event, httpMode) => {
-    return await startServer(httpMode);
+  ipcMain.handle('server-start', async (_event, httpMode, context) => {
+    if (serverStarting) return { success: false, error: 'The server is already starting.' };
+    serverStarting = true;
+    try { return await startServer(httpMode, context); }
+    finally { serverStarting = false; }
   });
 
   ipcMain.handle('server-stop', async () => {
@@ -803,6 +831,7 @@ function setupIPC() {
   });
 
   ipcMain.handle('start-ollama', async () => {
+    if (activeEngine !== 'ollama') return { success: false, error: 'Ollama is inactive for this server session.' };
     const { spawn, execSync } = require('child_process');
     const path = require('path');
     const fs = require('fs');
@@ -1226,6 +1255,7 @@ function setupIPC() {
 
   /** Pull a model from Ollama registry */
   ipcMain.handle('pull-model', async (event, modelName) => {
+    if (activeEngine !== 'ollama') return { success: false, error: 'Add GGUF models using the Kasalix AI Engine app.' };
     try {
       const http = require('http');
       return new Promise((resolve) => {
@@ -1668,17 +1698,13 @@ function createWindow() {
       // Refresh GPU info asynchronously (non-blocking, cached for next poll)
       getGpuInfo(() => {});
 
-      let models = [];
-      if (serverStatus.running) {
-        try {
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 3000);
-          models = await getRunningModels();
-          clearTimeout(timeout);
-        } catch { models = []; }
-      }
-
-      mainWindow.webContents.send('dashboard-update', { stats, ips, serverStatus, models });
+      const isKasalix = activeEngine === 'kasalix';
+      const engineState = isKasalix ? await engineManager.running() : null;
+      const engineRunning = isKasalix ? Boolean(engineState) : undefined;
+      const models = isKasalix
+        ? engineState?.phase === 'ready' && engineState.model ? [{ name: engineState.model.label || engineState.model.id }] : []
+        : serverStatus.running ? await getRunningModels() : [];
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('dashboard-update', { stats, ips, serverStatus, models, engineRunning });
     }
   }, 2000);
 }

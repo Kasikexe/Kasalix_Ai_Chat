@@ -52,6 +52,10 @@ let state = {
   serverRunning: false,
   httpMode: false,
   autoStart: true,
+  engine: 'ollama',
+  startupEngine: 'ask',
+  engineContext: 4096,
+  autoDownloadEngineUpdates: true,
 };
 
 // ─── Settings Persistence ───────────────────────────────────────
@@ -60,6 +64,9 @@ async function loadGuiSettings() {
   if (saved) {
     if (saved.httpMode !== undefined) state.httpMode = saved.httpMode;
     if (saved.autoStart !== undefined) state.autoStart = saved.autoStart;
+    if (['ask', 'ollama', 'kasalix'].includes(saved.startupEngine)) state.startupEngine = saved.startupEngine;
+    if (Number.isInteger(saved.engineContext) && saved.engineContext >= 512 && saved.engineContext <= 131072) state.engineContext = saved.engineContext;
+    state.autoDownloadEngineUpdates = saved.autoDownloadEngineUpdates !== false;
   }
   // Apply toggles
   httpToggle.classList.toggle('toggle-on', state.httpMode);
@@ -67,9 +74,12 @@ async function loadGuiSettings() {
 }
 
 async function saveGuiSettings() {
-  await API.saveGuiSettings({
+  return API.saveGuiSettings({
     httpMode: state.httpMode,
     autoStart: state.autoStart,
+    startupEngine: state.startupEngine,
+    engineContext: state.nextEngineContext ?? state.engineContext,
+    autoDownloadEngineUpdates: state.autoDownloadEngineUpdates,
   });
 }
 
@@ -214,6 +224,127 @@ function showStartupRetry() {
 }
 
 // ─── Startup Sequence ───────────────────────────────────────────
+function engineName() {
+  return state.engine === 'kasalix' ? 'Kasalix AI Engine' : 'Ollama';
+}
+
+async function chooseStartupEngine() {
+  const status = await API.getEngineStatus();
+  if (!status.supported) return 'ollama';
+  if (state.startupEngine !== 'ask') return state.startupEngine;
+  const picker = $('engineStartupChoice');
+  picker.hidden = false;
+  $('checklist').hidden = true;
+  return new Promise((resolve) => {
+    for (const [button, engine] of [['startupChooseOllama', 'ollama'], ['startupChooseKasalix', 'kasalix']]) {
+      $(button).onclick = () => {
+        picker.hidden = true;
+        $('checklist').hidden = false;
+        resolve(engine);
+      };
+    }
+    $('startupChooseKasalix').focus();
+  });
+}
+
+async function ensureKasalixEngine() {
+  let result = await API.startEngine();
+  if (result.missing && confirm('Kasalix AI Engine is missing. Download the verified installer and open setup?')) {
+    log('Downloading the Kasalix AI Engine installer. Complete setup when it opens.');
+    result = await API.installEngine();
+    if (result.success) result = await API.startEngine();
+  }
+  if (!result.success) log(result.error || 'Kasalix AI Engine could not be started.');
+  return result.success;
+}
+
+let engineSettingsBusy = false;
+let engineRelease;
+
+async function enterEngineView() {
+  $('enginePreference').value = state.startupEngine;
+  $('engineContext').value = state.nextEngineContext ?? state.engineContext;
+  $('engineAutoDownload').checked = state.autoDownloadEngineUpdates;
+  $('engineSessionStatus').textContent = `${engineName()} is selected for this session.`;
+  if (engineSettingsBusy) return;
+  const status = await API.getEngineStatus();
+  $('engineInstall').disabled = !status.canInstall;
+  $('engineCheck').disabled = !status.canInstall;
+  $('enginePreference').querySelector('[value="kasalix"]').disabled = !status.supported;
+  const message = status.installed ? `${status.running ? 'Running' : 'Installed'}${status.version ? ` · v${status.version}` : ' · version unknown'}`
+    : status.running ? 'Connected to a development engine' : status.canInstall ? 'Install Kasalix AI Engine to get started.' : 'The engine installer requires Windows.';
+  $('engineInstallStatus').textContent = status.error || message;
+  if (engineRelease) displayEngineRelease(engineRelease);
+}
+
+function displayEngineRelease(info) {
+  const installed = info.version ? `Installed v${info.version}.` : info.installed ? 'Installed version unknown.' : 'Engine is missing.';
+  $('engineInstallStatus').textContent = `${installed} ${info.downloaded ? 'Downloaded' : 'Latest release'} v${info.latestVersion}.`;
+  $('engineInstall').textContent = info.downloaded ? 'Open installer' : 'Download and install';
+}
+
+async function checkEngineRelease(autoDownload = false) {
+  if (engineSettingsBusy) return;
+  engineSettingsBusy = true;
+  $('engineCheck').disabled = true;
+  $('engineInstall').disabled = true;
+  $('engineInstallStatus').textContent = 'Checking for an engine release…';
+  try {
+    const info = await API.getEngineRelease();
+    if (info.error) throw new Error(info.error);
+    engineRelease = info;
+    if (autoDownload && info.installed && (info.updateAvailable || !info.version) && !info.downloaded) {
+      $('engineInstallStatus').textContent = `Downloading engine v${info.latestVersion}…`;
+      const download = await API.downloadEngine();
+      if (!download.success) throw new Error(download.error);
+      engineRelease = { ...info, latestVersion: download.version, downloaded: true };
+    }
+    displayEngineRelease(engineRelease);
+  } catch (error) {
+    $('engineInstallStatus').textContent = error.message;
+  } finally {
+    engineSettingsBusy = false;
+    $('engineCheck').disabled = false;
+    $('engineInstall').disabled = false;
+  }
+}
+
+$('engineCheck').onclick = () => checkEngineRelease();
+$('engineInstall').onclick = async () => {
+  if (engineSettingsBusy) return;
+  engineSettingsBusy = true;
+  $('engineCheck').disabled = true;
+  $('engineInstall').disabled = true;
+  $('engineInstallStatus').textContent = 'Preparing the verified installer…';
+  try {
+    const result = await API.installEngine();
+    if (!result.success) throw new Error(result.error);
+    engineRelease = null;
+    $('engineInstallStatus').textContent = `Installed Kasalix AI Engine v${result.version}.`;
+    if (state.engine === 'kasalix') {
+      const start = await API.startEngine();
+      updateOllamaBadge(start.success);
+      if (!start.success) throw new Error(start.error);
+    }
+  } catch (error) {
+    $('engineInstallStatus').textContent = error.message;
+  } finally {
+    engineSettingsBusy = false;
+    $('engineCheck').disabled = false;
+    $('engineInstall').disabled = false;
+  }
+};
+
+$('engineSave').onclick = async () => {
+  const input = $('engineContext');
+  if (!input.reportValidity() || !input.value) return;
+  state.startupEngine = $('enginePreference').value;
+  state.nextEngineContext = Number(input.value);
+  state.autoDownloadEngineUpdates = $('engineAutoDownload').checked;
+  const result = await saveGuiSettings();
+  $('engineSaveStatus').textContent = result.success ? 'Saved for next startup' : result.error;
+};
+
 async function runStartup() {
   const mark = (id, status) => {
     const el = $(id);
@@ -230,23 +361,34 @@ async function runStartup() {
 
 
 
-  // Step 1: Check Ollama (non-blocking — server starts either way)
-  mark('check-deps', 'active');
-  log('Checking if Ollama is available...');
-  let ollamaOk = false;
-  try {
-    ollamaOk = await ensureOllama();
-  } catch (e) {
-    log('Ollama check failed: ' + e.message);
+  let choice = await chooseStartupEngine();
+  const selected = await API.selectEngine(choice);
+  if (!selected.success) {
+    log(selected.error);
+    choice = 'ollama';
+    await API.selectEngine(choice);
   }
-  if (ollamaOk) {
-    mark('check-deps', 'done');
-    updateOllamaBadge(true);
-    log('Ollama is running ✓');
-  } else {
-    mark('check-deps', 'error');
-    updateOllamaBadge(false);
-    log('Ollama not found — AI features will be unavailable');
+  state.engine = choice;
+  document.body.dataset.engine = choice;
+  refreshModePill();
+  $('activeEngineLabel').textContent = engineName();
+  $('engineCheckLabel').textContent = `Checking ${engineName()}…`;
+  mark('check-deps', 'active');
+  let engineReady = false;
+  try {
+    engineReady = choice === 'kasalix' ? await ensureKasalixEngine() : await ensureOllama();
+  } catch (e) {
+    log(`${engineName()} check failed: ${e.message}`);
+  }
+  mark('check-deps', engineReady ? 'done' : 'error');
+  updateOllamaBadge(engineReady);
+  log(engineReady ? `${engineName()} is ready ✓` : `${engineName()} is unavailable.`);
+  if (choice === 'kasalix' && !engineReady) {
+    showToast('Kasalix AI Engine is unavailable. Open Kasalix Engine Settings to retry setup.', 'warning');
+  }
+  if (choice === 'kasalix' && state.autoDownloadEngineUpdates && engineReady) {
+    const status = await API.getEngineStatus();
+    if (status.installed) checkEngineRelease(true);
   }
 
   // Step 2: Backend (self-contained exe — nothing to install)
@@ -274,7 +416,7 @@ async function startServer() {
   startBtn.disabled = true;
   startBtn.textContent = 'Starting...';
 
-  const result = await API.startServer(state.httpMode);
+  const result = await API.startServer(state.httpMode, state.engineContext);
 
   if (result.success) {
     state.serverRunning = true;
@@ -388,7 +530,7 @@ async function refreshModePill() {
   try {
     const settings = await API.getApiKeySettings();
     if (settings && settings.cloudMode) {
-      const mode = settings.cloudMode;
+      const mode = state.engine === 'kasalix' ? 'local' : settings.cloudMode;
       const icon = mode === 'auto' ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>' : mode === 'local' ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>' : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>';
       const label = mode === 'auto' ? 'Auto' : mode === 'local' ? 'Local Only' : 'Cloud Only';
       const modeClass = `mode-${mode}`;
@@ -625,7 +767,7 @@ function updateModels(models) {
   }
   container.innerHTML = models.map(m => `
     <div class="model-row">
-      <span class="model-name">${m.name || 'Unknown'}</span>
+      <span class="model-name">${escapeHtml(m.name || 'Unknown')}</span>
       <span class="model-status">Running</span>
     </div>
   `).join('');
@@ -633,6 +775,7 @@ function updateModels(models) {
 
 // ─── Dashboard Update Handler ────────────────────────────────────
 API.onDashboardUpdate((data) => {
+  if (state.engine === 'kasalix' && typeof data.engineRunning === 'boolean') updateOllamaBadge(data.engineRunning);
   if (data.stats) updateStats(data.stats);
   if (data.ips) updateIPs(data.ips);
   if (data.models) updateModels(data.models);
@@ -795,6 +938,7 @@ const views = {
   plugins: $('view-plugins'),
   apikeys: $('view-apikeys'),
   ollama: $('view-ollama'),
+  kasalix: $('view-kasalix'),
 };
 
 function switchView(name) {
@@ -814,6 +958,7 @@ function switchView(name) {
   if (name === 'plugins') enterPluginsView();
   if (name === 'apikeys') enterApiKeysView();
   if (name === 'ollama') enterOllamaView();
+  if (name === 'kasalix') enterEngineView();
 }
 
 tabs.forEach((t) => t.addEventListener('click', () => switchView(t.dataset.view)));
@@ -927,13 +1072,13 @@ async function loadModelsView() {
   $('modelsGrid').innerHTML = '<div class="models-loading">Loading models…</div>';
   const [mRes, sRes, apiKeySettings] = await Promise.all([API.getInstalledModels(), API.getSettings(), API.getApiKeySettings()]);
   // Fetch available cloud models (await so chips render after load)
-  await fetchAvailableCloudModels();
+  if (state.engine === 'ollama') await fetchAvailableCloudModels();
   installedModels = (mRes && mRes.models) || [];
-  const saved = (sRes && sRes.modelAssignments) || {};
-  const savedCloud = (sRes && sRes.cloudModelAssignments) || {};
+  const saved = (state.engine === 'kasalix' ? sRes?.effectiveModelAssignments : sRes?.modelAssignments) || {};
+  const savedCloud = state.engine === 'ollama' ? sRes?.cloudModelAssignments || {} : {};
   // Sync API keys state for mode label
   if (apiKeySettings && apiKeySettings.cloudMode) apiKeysState.cloudMode = apiKeySettings.cloudMode;
-  localAssignments = { ...DEFAULT_ASSIGNMENTS };
+  localAssignments = modelAssignmentDefaults();
   cloudAssignments = {};
   // An explicit value wins — including an empty string, which is how the host
   // sets a category to "None" (must NOT fall back to the default on reload).
@@ -950,7 +1095,7 @@ async function loadModelsView() {
 
 function suggestFor(key) {
   if (key === 'vision') {
-    const v = installedModels.find((m) => /vl|vision|llava/i.test(m.name));
+    const v = installedModels.find((m) => state.engine === 'kasalix' ? m.supportsImages : /vl|vision|llava/i.test(m.name));
     if (v) return v.name;
   }
   if (key === 'code') {
@@ -999,13 +1144,14 @@ function renderModelsGrid() {
     const cur = localAssignments[key];
     const suggestion = suggestFor(key);
     const chips = installedModels
+      .filter((m) => state.engine !== 'kasalix' || key !== 'vision' || m.supportsImages)
       .map((m) => {
         const sel = m.name === cur;
         const size = m.details && m.details.parameter_size
           ? `<span class="chip-size">${esc(m.details.parameter_size)}</span>`
           : '';
         const noThink = (key === 'chat' || key === 'chat_thinking') && m.supportsThinking === false;
-        return `<button class="model-chip${sel ? ' selected' : ''}" data-key="${key}" data-model="${m.name}">${esc(m.name)}${noThink ? '<span class="chip-nothink">no thinking</span>' : ''}${size}</button>`;
+        return `<button class="model-chip${sel ? ' selected' : ''}" data-key="${key}" data-model="${esc(m.name)}">${esc(m.label || m.name)}${noThink ? '<span class="chip-nothink">no thinking</span>' : ''}${size}</button>`;
       })
       .join('');
     const thinkingNote = key === 'chat' && cur && !installedModels.find((m) => m.name === cur)?.supportsThinking
@@ -1015,7 +1161,7 @@ function renderModelsGrid() {
       ? '<div class="model-note">Used only when the Thinking toggle is ON, because the Chat model above can\'t think.</div>'
       : '';
     const suggBtn = suggestion && suggestion !== cur
-      ? `<button class="model-chip suggestion" data-key="${key}" data-model="${suggestion}">${S_SPARK} ${esc(suggestion)}</button>`
+      ? `<button class="model-chip suggestion" data-key="${key}" data-model="${esc(suggestion)}">${S_SPARK} ${esc(suggestion)}</button>`
       : '';
     const noneBtn = `<button class="model-chip none${cur === '' ? ' selected' : ''}" data-key="${key}" data-model="" title="Clear this category — no model used">None</button>`;
     return `<div class="model-card">
@@ -1120,13 +1266,13 @@ function renderModelsGrid() {
       <div class="models-section-header">
         <span class="section-icon">${S_MONITOR}</span>
         <div>
-          <h3>Local Models (Ollama)</h3>
-          <p>Pick from installed Ollama models on this machine</p>
+          <h3>Local Models (${engineName()})</h3>
+          <p>${state.engine === 'kasalix' ? 'Select models from the folder configured in Kasalix AI Engine' : 'Pick from installed Ollama models on this machine'}</p>
         </div>
       </div>
       <div class="models-grid-inner">${localSection}</div>
     </div>
-    <div class="models-section">
+    <div class="models-section" data-provider="ollama-cloud">
       <div class="models-section-header">
         <span class="section-icon">${S_CLOUD}</span>
         <div>
@@ -1219,8 +1365,10 @@ $('modelsSaveBtn').addEventListener('click', async () => {
   const status = $('modelsSaveStatus');
   status.textContent = 'Saving…';
   status.className = 'save-status';
-  const res = await API.saveSettings({ modelAssignments: localAssignments, cloudModelAssignments: cloudAssignments });
-  if (res && res.modelAssignments) {
+  const payload = state.engine === 'kasalix' ? { kasalixModelAssignments: localAssignments }
+    : { modelAssignments: localAssignments, cloudModelAssignments: cloudAssignments };
+  const res = await API.saveSettings(payload);
+  if (res && !res.error) {
     status.textContent = '✓ Saved';
     status.className = 'save-status ok';
     setTimeout(() => { status.textContent = ''; }, 2500);
@@ -1230,8 +1378,15 @@ $('modelsSaveBtn').addEventListener('click', async () => {
   }
 });
 
+function modelAssignmentDefaults() {
+  if (state.engine !== 'kasalix') return { ...DEFAULT_ASSIGNMENTS };
+  return Object.fromEntries(MODEL_KEYS.map((key) => [key, key === 'vision'
+    ? installedModels.find((model) => model.supportsImages)?.name || ''
+    : installedModels[0]?.name || '']));
+}
+
 $('modelsResetBtn').addEventListener('click', () => {
-  localAssignments = { ...DEFAULT_ASSIGNMENTS };
+  localAssignments = modelAssignmentDefaults();
   cloudAssignments = {};
   renderModelsGrid();
   const status = $('modelsSaveStatus');

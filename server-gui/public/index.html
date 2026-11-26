@@ -36,7 +36,7 @@
       </div>
       <div class="status-badge" id="ollamaStatus">
         <span class="dot dot-offline"></span>
-        Ollama
+        <span id="activeEngineLabel">Ollama</span>
       </div>
       <div class="status-badge" id="serverStatus">
         <span class="dot dot-offline"></span>
@@ -73,6 +73,7 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       Ollama
     </button>
+    <button class="tab" data-view="kasalix">Kasalix Engine Settings</button>
   </nav>
 
   <!-- ═══ DASHBOARD VIEW ═══ -->
@@ -828,15 +829,55 @@
     </div>
   </div>
 
+  <div class="view" id="view-kasalix" style="display:none">
+    <div class="view-header">
+      <div class="view-title-row"><div><h2>Kasalix Engine Settings</h2><p id="engineSessionStatus"></p></div></div>
+      <div class="view-actions">
+        <span class="save-status" id="engineSaveStatus" role="status"></span>
+        <button type="button" class="btn btn-small btn-primary" id="engineSave">Save settings</button>
+      </div>
+    </div>
+    <div class="engine-settings">
+      <section class="card engine-settings-card">
+        <h3>Startup</h3>
+        <label for="enginePreference">Engine to start</label>
+        <select class="ollama-setting-select" id="enginePreference">
+          <option value="ask">Ask every time</option>
+          <option value="ollama">Ollama</option>
+          <option value="kasalix">Kasalix AI Engine</option>
+        </select>
+        <label for="engineContext">Kasalix context size (tokens)</label>
+        <input class="apikeys-input" id="engineContext" type="number" min="512" max="131072" step="1" value="4096" />
+        <p>Changes apply the next time you open the Server App.</p>
+      </section>
+      <section class="card engine-settings-card">
+        <h3>Installation and updates</h3>
+        <label class="engine-checkbox"><input type="checkbox" id="engineAutoDownload" /> Download engine updates automatically</label>
+        <p id="engineInstallStatus" role="status"></p>
+        <div class="engine-actions">
+          <button type="button" class="btn btn-small btn-ghost" id="engineCheck">Check for updates</button>
+          <button type="button" class="btn btn-small btn-primary" id="engineInstall">Download and install</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <!-- ═══ Start-up Checklist (shown on launch) ═══ -->
   <div class="overlay" id="startupOverlay">
     <div class="overlay-content">
       <div class="overlay-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg></div>
       <h2>Starting Kasalix AI Chat Server</h2>
+      <div id="engineStartupChoice" hidden>
+        <p>Choose the AI engine for this session.</p>
+        <div class="engine-actions">
+          <button type="button" class="btn btn-small btn-ghost" id="startupChooseOllama">Ollama</button>
+          <button type="button" class="btn btn-small btn-primary" id="startupChooseKasalix">Kasalix AI Engine</button>
+        </div>
+      </div>
       <div class="checklist" id="checklist">
         <div class="check-item" id="check-deps">
           <span class="check-spinner"></span>
-          <span>Checking if Ollama is available...</span>
+          <span id="engineCheckLabel">Checking the AI engine…</span>
         </div>
         <div class="check-item" id="check-ollama">
           <span class="check-spinner"></span>

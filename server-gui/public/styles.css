@@ -1664,6 +1664,25 @@ button:focus-visible, .btn:focus-visible, .tab:focus-visible {
 .errors-block p { margin-bottom: 4px; }
 .errors-block strong { color: var(--text); }
 
+/* ═══ Engine Settings ═══ */
+.engine-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+  padding: 16px;
+}
+
+.engine-settings-card { display: grid; gap: 10px; align-content: start; font-size: 13px; }
+.engine-settings-card h3 { font-size: 14px; }
+.engine-settings-card p { color: var(--text-dim); line-height: 1.4; }
+.engine-settings-card .engine-checkbox { display: flex; align-items: center; gap: 8px; }
+.engine-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.engine-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+#engineStartupChoice .engine-actions { justify-content: center; margin: 12px 0; }
+body[data-engine="kasalix"] [data-view="ollama"],
+body[data-engine="kasalix"] [data-provider="ollama-cloud"],
+body[data-engine="kasalix"] #ollamaCard { display: none; }
+
 /* ═══ Plugins ═══ */
 .docker-setup-banner {
   margin: 0 0 12px;
