@@ -12,6 +12,31 @@ const installerName = 'KasalixAiEngine-Setup.exe';
 const loopback = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/;
 const versionPattern = /^v?(\d+\.\d+\.\d+)$/;
 
+// The installed tray app only exposes request cancellation over HTTP. Resolve
+// its listener back to the same-user desktop process before stopping its tree.
+const stopInstalledEngine = String.raw`
+$ErrorActionPreference = 'Stop'
+$port = [int]$env:KASALIX_RESTART_PORT
+$enginePid = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen | Select-Object -ExpandProperty OwningProcess -Unique)
+if ($enginePid.Count -ne 1) { exit 4 }
+$target = Get-Process -Id $enginePid[0]
+$null = $target.Handle
+$process = Get-CimInstance Win32_Process -Filter "ProcessId = $($target.Id)"
+$sid = (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid).Sid
+if ($target.SessionId -ne (Get-Process -Id $PID).SessionId -or $sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { exit 4 }
+$launcher = $env:KASALIX_RESTART_LAUNCHER
+$script = Join-Path (Split-Path -Parent $launcher) 'scripts\desktop_app.py'
+$frozen = $process.ExecutablePath -ieq $launcher
+$installedPython = $process.Name -ieq 'pythonw.exe' -and $process.CommandLine -and $process.CommandLine.TrimEnd().EndsWith((' -E -s "' + $script + '"'), [StringComparison]::OrdinalIgnoreCase)
+if (!$frozen -and !$installedPython) { exit 4 }
+$state = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/status" -TimeoutSec 3
+if ($state.apiVersion -ne 1 -or $state.instanceId -cne $env:KASALIX_RESTART_INSTANCE) { exit 4 }
+if ($state.generating -or $state.phase -eq 'loading') { exit 3 }
+if ($target.HasExited) { exit 4 }
+& (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $target.Id /T /F | Out-Null
+exit $LASTEXITCODE
+`;
+
 function readJson(file) {
   if (!file) return null;
   return fs.promises.readFile(file, 'utf8').then(JSON.parse).catch(() => null);
@@ -80,13 +105,18 @@ function makeEngineManager(userData, network) {
     return null;
   }
 
-  async function running() {
+  async function connection() {
     const override = process.env.KASALIX_ENGINE_URL;
     const record = override ? { baseUrl: override, apiVersion: 1 } : await readJson(descriptor);
     const match = record?.apiVersion === 1 && loopback.exec(record.baseUrl);
     if (!match || Number(match[1]) > 65535 || (!override && !record.instanceId)) return null;
     const status = await localStatus(record.baseUrl);
-    return status?.apiVersion === 1 && status.instanceId && (override || status.instanceId === record.instanceId) ? status : null;
+    if (status?.apiVersion !== 1 || !status.instanceId || (!override && status.instanceId !== record.instanceId)) return null;
+    return { status, port: match[1] };
+  }
+
+  async function running() {
+    return (await connection())?.status ?? null;
   }
 
   async function status() {
@@ -95,6 +125,7 @@ function makeEngineManager(userData, network) {
     const recorded = launcherStat && installedReceipt?.launcher === launcher && installedReceipt?.mtime === launcherStat.mtimeMs
       ? installedReceipt.version : null;
     return { supported, canInstall: process.platform === 'win32', installed: Boolean(launcher), running: Boolean(live),
+      canRestart: Boolean(launcher && !process.env.KASALIX_ENGINE_URL),
       version: versionPattern.exec(live?.appVersion || live?.version || recorded || '')?.[1] || null };
   }
 
@@ -102,6 +133,10 @@ function makeEngineManager(userData, network) {
     if (await running()) return { success: true };
     const launcher = await executable();
     if (!launcher) return { success: false, missing: !process.env.KASALIX_ENGINE_URL, error: 'Start or install Kasalix AI Engine.' };
+    return launch(launcher);
+  }
+
+  async function launch(launcher, previousInstance) {
     await new Promise((resolve, reject) => {
       const child = spawn(launcher, [], { detached: true, stdio: 'ignore', cwd: path.dirname(launcher) });
       child.once('error', reject);
@@ -109,10 +144,38 @@ function makeEngineManager(userData, network) {
     });
     const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
-      if (await running()) return { success: true };
+      const live = await running();
+      if (live && live.instanceId !== previousInstance) return { success: true };
       await delay(500);
     }
     return { success: false, error: 'Kasalix AI Engine did not publish its connection. Open it from the Start menu and try again.' };
+  }
+
+  async function restart() {
+    if (operation) throw new Error('Wait for the current engine operation to finish.');
+    operation = true;
+    try {
+      const launcher = await executable();
+      if (!launcher || process.env.KASALIX_ENGINE_URL) throw new Error('Restart is available for the installed Windows engine.');
+      const current = await connection();
+      if (!current) return await launch(launcher);
+      const busy = 'Wait for the engine to finish generating or loading its model before restarting.';
+      if (current.status.generating || current.status.phase === 'loading') throw new Error(busy);
+      const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      try {
+        await promisify(execFile)(powershell, ['-NoProfile', '-NonInteractive', '-Command', stopInstalledEngine], {
+          windowsHide: true, timeout: 15_000,
+          env: { ...process.env, KASALIX_RESTART_PORT: current.port, KASALIX_RESTART_LAUNCHER: launcher,
+            KASALIX_RESTART_INSTANCE: current.status.instanceId },
+        });
+      } catch (error) {
+        if (error.code === 3) throw new Error(busy);
+        throw new Error('Could not verify and close the engine. Choose Quit engine in the tray, then click Restart engine again.');
+      }
+      return await launch(launcher, current.status.instanceId);
+    } finally {
+      operation = false;
+    }
   }
 
   async function latest() {
@@ -199,7 +262,7 @@ function makeEngineManager(userData, network) {
     }
   }
 
-  return { supported, running, status, start, updateInfo, prepare };
+  return { supported, running, status, start, restart, updateInfo, prepare };
 }
 
 module.exports = { makeEngineManager };

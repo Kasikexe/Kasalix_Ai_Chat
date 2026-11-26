@@ -763,6 +763,8 @@ function setupIPC() {
   ipcMain.handle('engine-install', engineAction(() => engineManager.prepare(true)));
   ipcMain.handle('engine-start', engineAction(() => activeEngine === 'kasalix'
     ? engineManager.start() : { success: false, error: 'Select Kasalix AI Engine at startup first.' }));
+  ipcMain.handle('engine-restart', engineAction(() => activeEngine === 'kasalix'
+    ? engineManager.restart() : { success: false, error: 'Select Kasalix AI Engine at startup first.' }));
   ipcMain.handle('engine-select', (_event, engine) => {
     if (((serverProcess || serverStarting) && engine !== activeEngine) || !['ollama', 'kasalix'].includes(engine)
         || (engine === 'kasalix' && !engineManager.supported)) {

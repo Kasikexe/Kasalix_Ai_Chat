@@ -260,17 +260,27 @@ async function ensureKasalixEngine() {
 
 let engineSettingsBusy = false;
 let engineRelease;
+let engineCanRestart = false;
+let engineCanInstall = false;
+
+function setEngineSettingsBusy(busy) {
+  engineSettingsBusy = busy;
+  $('engineCheck').disabled = busy || !engineCanInstall;
+  $('engineInstall').disabled = busy || !engineCanInstall;
+  $('engineRestart').disabled = busy || !engineCanRestart;
+}
 
 async function enterEngineView() {
   $('enginePreference').value = state.startupEngine;
   $('engineContext').value = state.nextEngineContext ?? state.engineContext;
   $('engineAutoDownload').checked = state.autoDownloadEngineUpdates;
   $('engineSessionStatus').textContent = `${engineName()} is selected for this session.`;
-  if (engineSettingsBusy) return;
   const status = await API.getEngineStatus();
-  $('engineInstall').disabled = !status.canInstall;
-  $('engineCheck').disabled = !status.canInstall;
+  engineCanInstall = status.canInstall === true;
+  engineCanRestart = state.engine === 'kasalix' && status.canRestart === true;
+  setEngineSettingsBusy(engineSettingsBusy);
   $('enginePreference').querySelector('[value="kasalix"]').disabled = !status.supported;
+  if (engineSettingsBusy) return;
   const message = status.installed ? `${status.running ? 'Running' : 'Installed'}${status.version ? ` · v${status.version}` : ' · version unknown'}`
     : status.running ? 'Connected to a development engine' : status.canInstall ? 'Install Kasalix AI Engine to get started.' : 'The engine installer requires Windows.';
   $('engineInstallStatus').textContent = status.error || message;
@@ -285,9 +295,7 @@ function displayEngineRelease(info) {
 
 async function checkEngineRelease(autoDownload = false) {
   if (engineSettingsBusy) return;
-  engineSettingsBusy = true;
-  $('engineCheck').disabled = true;
-  $('engineInstall').disabled = true;
+  setEngineSettingsBusy(true);
   $('engineInstallStatus').textContent = 'Checking for an engine release…';
   try {
     const info = await API.getEngineRelease();
@@ -303,18 +311,29 @@ async function checkEngineRelease(autoDownload = false) {
   } catch (error) {
     $('engineInstallStatus').textContent = error.message;
   } finally {
-    engineSettingsBusy = false;
-    $('engineCheck').disabled = false;
-    $('engineInstall').disabled = false;
+    setEngineSettingsBusy(false);
   }
 }
 
 $('engineCheck').onclick = () => checkEngineRelease();
+$('engineRestart').onclick = async () => {
+  if (engineSettingsBusy || !engineCanRestart) return;
+  setEngineSettingsBusy(true);
+  $('engineInstallStatus').textContent = 'Restarting Kasalix AI Engine…';
+  try {
+    const result = await API.restartEngine();
+    if (!result.success) throw new Error(result.error);
+    updateOllamaBadge(true);
+    $('engineInstallStatus').textContent = 'Kasalix AI Engine restarted.';
+  } catch (error) {
+    $('engineInstallStatus').textContent = error.message;
+  } finally {
+    setEngineSettingsBusy(false);
+  }
+};
 $('engineInstall').onclick = async () => {
   if (engineSettingsBusy) return;
-  engineSettingsBusy = true;
-  $('engineCheck').disabled = true;
-  $('engineInstall').disabled = true;
+  setEngineSettingsBusy(true);
   $('engineInstallStatus').textContent = 'Preparing the verified installer…';
   try {
     const result = await API.installEngine();
@@ -322,6 +341,8 @@ $('engineInstall').onclick = async () => {
     engineRelease = null;
     $('engineInstallStatus').textContent = `Installed Kasalix AI Engine v${result.version}.`;
     if (state.engine === 'kasalix') {
+      const status = await API.getEngineStatus();
+      engineCanRestart = status.canRestart === true;
       const start = await API.startEngine();
       updateOllamaBadge(start.success);
       if (!start.success) throw new Error(start.error);
@@ -329,9 +350,7 @@ $('engineInstall').onclick = async () => {
   } catch (error) {
     $('engineInstallStatus').textContent = error.message;
   } finally {
-    engineSettingsBusy = false;
-    $('engineCheck').disabled = false;
-    $('engineInstall').disabled = false;
+    setEngineSettingsBusy(false);
   }
 };
 

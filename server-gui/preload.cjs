@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('serverAPI', {
   downloadEngine: () => ipcRenderer.invoke('engine-download'),
   installEngine: () => ipcRenderer.invoke('engine-install'),
   startEngine: () => ipcRenderer.invoke('engine-start'),
+  restartEngine: () => ipcRenderer.invoke('engine-restart'),
 
   // ─── System Stats ──────────────────────────
   getStats: () => ipcRenderer.invoke('get-stats'),
