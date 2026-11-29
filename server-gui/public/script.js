@@ -55,6 +55,7 @@ let state = {
   engine: 'ollama',
   startupEngine: 'ask',
   engineContext: 4096,
+  engineMaxOutputTokens: 0,
   autoDownloadEngineUpdates: true,
 };
 
@@ -66,6 +67,7 @@ async function loadGuiSettings() {
     if (saved.autoStart !== undefined) state.autoStart = saved.autoStart;
     if (['ask', 'ollama', 'kasalix'].includes(saved.startupEngine)) state.startupEngine = saved.startupEngine;
     if (Number.isInteger(saved.engineContext) && saved.engineContext >= 512 && saved.engineContext <= 131072) state.engineContext = saved.engineContext;
+    if (Number.isInteger(saved.engineMaxOutputTokens) && saved.engineMaxOutputTokens >= 1 && saved.engineMaxOutputTokens <= 131071) state.engineMaxOutputTokens = saved.engineMaxOutputTokens;
     state.autoDownloadEngineUpdates = saved.autoDownloadEngineUpdates !== false;
   }
   // Apply toggles
@@ -79,6 +81,7 @@ async function saveGuiSettings() {
     autoStart: state.autoStart,
     startupEngine: state.startupEngine,
     engineContext: state.nextEngineContext ?? state.engineContext,
+    engineMaxOutputTokens: state.nextEngineMaxOutputTokens ?? state.engineMaxOutputTokens,
     autoDownloadEngineUpdates: state.autoDownloadEngineUpdates,
   });
 }
@@ -273,6 +276,7 @@ function setEngineSettingsBusy(busy) {
 async function enterEngineView() {
   $('enginePreference').value = state.startupEngine;
   $('engineContext').value = state.nextEngineContext ?? state.engineContext;
+  $('engineMaxOutputTokens').value = (state.nextEngineMaxOutputTokens ?? state.engineMaxOutputTokens) || '';
   $('engineAutoDownload').checked = state.autoDownloadEngineUpdates;
   $('engineSessionStatus').textContent = `${engineName()} is selected for this session.`;
   const status = await API.getEngineStatus();
@@ -355,10 +359,12 @@ $('engineInstall').onclick = async () => {
 };
 
 $('engineSave').onclick = async () => {
-  const input = $('engineContext');
-  if (!input.reportValidity() || !input.value) return;
+  const context = $('engineContext');
+  const output = $('engineMaxOutputTokens');
+  if (!context.reportValidity() || !context.value || !output.reportValidity()) return;
   state.startupEngine = $('enginePreference').value;
-  state.nextEngineContext = Number(input.value);
+  state.nextEngineContext = Number(context.value);
+  state.nextEngineMaxOutputTokens = Number(output.value);
   state.autoDownloadEngineUpdates = $('engineAutoDownload').checked;
   const result = await saveGuiSettings();
   $('engineSaveStatus').textContent = result.success ? 'Saved for next startup' : result.error;
@@ -435,7 +441,7 @@ async function startServer() {
   startBtn.disabled = true;
   startBtn.textContent = 'Starting...';
 
-  const result = await API.startServer(state.httpMode, state.engineContext);
+  const result = await API.startServer(state.httpMode, state.engineContext, state.engineMaxOutputTokens);
 
   if (result.success) {
     state.serverRunning = true;

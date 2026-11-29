@@ -166,8 +166,13 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
                           or ((status.get("model") or {}).get("id") == model and status.get("vision"))))
             wire_messages = _messages(messages, vision)
             status = await _ready(client, status, model, context, vision)
+            # A configured server maximum also supplies the default for clients without a limit.
+            configured = os.environ.get("KASALIX_ENGINE_MAX_OUTPUT_TOKENS", "")
+            maximum = int(configured) if re.fullmatch(r"[1-9][0-9]{0,5}", configured) else None
+            requested = opts.max_tokens if type(opts.max_tokens) is int and opts.max_tokens > 0 else maximum or 1024
+            max_output = max(1, min(requested, maximum or requested, status["activeContext"] - 1))
             body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
-                    "max_tokens": max(1, min(opts.max_tokens or 1024, status["activeContext"] - 1)),
+                    "max_tokens": max_output,
                     "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": opts.think is True}}
             if opts.temperature is not None:
                 body["temperature"] = opts.temperature

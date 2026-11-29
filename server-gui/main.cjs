@@ -403,7 +403,7 @@ function resolveBackendCommand() {
 }
 
 // ─── Server Management ───────────────────────────────────────────
-async function startServer(httpMode, context) {
+async function startServer(httpMode, context, maxOutputTokens) {
   if (serverProcess) {
     return { success: false, error: 'Server already running' };
   }
@@ -519,6 +519,7 @@ async function startServer(httpMode, context) {
     GENERATED_IMAGES_DIR,
     KASALIX_LOCAL_ENGINE: activeEngine,
     KASALIX_ENGINE_CONTEXT: String(Number.isInteger(context) && context >= 512 && context <= 131072 ? context : 4096),
+    KASALIX_ENGINE_MAX_OUTPUT_TOKENS: String(Number.isInteger(maxOutputTokens) && maxOutputTokens >= 1 && maxOutputTokens <= 131071 ? maxOutputTokens : 0),
   };
 
   // Add SSL cert paths if using HTTPS
@@ -781,10 +782,10 @@ function setupIPC() {
   });
 
   // Server control
-  ipcMain.handle('server-start', async (_event, httpMode, context) => {
+  ipcMain.handle('server-start', async (_event, httpMode, context, maxOutputTokens) => {
     if (serverStarting) return { success: false, error: 'The server is already starting.' };
     serverStarting = true;
-    try { return await startServer(httpMode, context); }
+    try { return await startServer(httpMode, context, maxOutputTokens); }
     finally { serverStarting = false; }
   });
 

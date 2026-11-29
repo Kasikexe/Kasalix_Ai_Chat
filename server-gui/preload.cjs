@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('serverAPI', {
   // ─── Server Control ────────────────────────
-  startServer: (httpMode, context) => ipcRenderer.invoke('server-start', httpMode, context),
+  startServer: (httpMode, context, maxOutputTokens) => ipcRenderer.invoke('server-start', httpMode, context, maxOutputTokens),
   stopServer: () => ipcRenderer.invoke('server-stop'),
   getServerStatus: () => ipcRenderer.invoke('server-status'),
   isPortOpen: (port) => ipcRenderer.invoke('server-is-port-open', port),

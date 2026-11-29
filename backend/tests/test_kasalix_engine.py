@@ -31,7 +31,17 @@ def mock_engine(monkeypatch, handler):
 
 
 @pytest.mark.asyncio
-async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(engine, monkeypatch):
+@pytest.mark.parametrize(("client_limit", "server_limit", "active_context", "expected_limit"), [
+    (3000, None, 1024, 1023),
+    (None, None, 4096, 1024),
+    (3000, 512, 4096, 512),
+    (None, 1600, 4096, 1600),
+    (256, 512, 4096, 256),
+    (None, 1600, 1024, 1023),
+])
+async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(engine, monkeypatch, client_limit,
+                                                                          server_limit, active_context, expected_limit):
+    monkeypatch.setenv("KASALIX_ENGINE_MAX_OUTPUT_TOKENS", str(server_limit or 0))
     calls = []
     model = {"id": "nested/Model.gguf", "label": "Model", "bytes": 10, "supportsImages": False}
     state = {"apiVersion": 1, "instanceId": "engine-a", "phase": "idle", "model": None}
@@ -47,7 +57,7 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
         body = json.loads(request.content)
         if request.url.path == "/api/model":
             assert body == {"model": model["id"], "context": 4096, "vision": False}
-            state.update(phase="ready", model=model, context=4096, activeContext=1024)
+            state.update(phase="ready", model=model, context=4096, activeContext=active_context)
             return httpx.Response(202, json=state)
         assert request.url.path == "/v1/chat/completions"
         assert len(body["requestId"]) == 32 and body["model"] == model["id"]
@@ -57,7 +67,7 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
             {"role": "assistant", "content": "Previous reply"},
             {"role": "user", "content": "Follow-up"},
         ]
-        assert body["max_tokens"] == 1023 and body["temperature"] == 0.2
+        assert body["max_tokens"] == expected_limit and body["temperature"] == 0.2
         assert "tools" not in body and body["chat_template_kwargs"]["enable_thinking"]
         stream = (
             'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n'
@@ -73,7 +83,7 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
     assignments = await get_kasalix_assignments({"modelAssignments": {"chat": "ollama-only"}})
     assert assignments["chat"] == model["id"] and assignments["vision"] == ""
     chunks, thinking = [], []
-    opts = StreamOptions(temperature=0.2, max_tokens=3000, think=True, on_thinking=thinking.append,
+    opts = StreamOptions(temperature=0.2, max_tokens=client_limit, think=True, on_thinking=thinking.append,
                          api_key="cloud-secret", base_url="https://example.invalid")
     messages = [
         {"role": "system", "content": "Workspace context"},
