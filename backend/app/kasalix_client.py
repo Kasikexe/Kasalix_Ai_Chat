@@ -174,6 +174,12 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
             body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
                     "max_tokens": max_output,
                     "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": opts.think is True}}
+            if isinstance(opts.output_format, dict):
+                body["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": "chat_response", "schema": opts.output_format,
+                }}
+            elif opts.output_format == "json":
+                body["response_format"] = {"type": "json_object"}
             if opts.temperature is not None:
                 body["temperature"] = opts.temperature
             if opts.top_p is not None:

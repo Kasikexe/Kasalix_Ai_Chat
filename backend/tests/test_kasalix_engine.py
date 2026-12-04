@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from app import kasalix_client
+from app import agent, kasalix_client
 from app.model_assignments import get_kasalix_assignments
 from app.ollama_client import StreamOptions, stream_chat_with_tools
 
@@ -14,6 +14,8 @@ def engine(monkeypatch, tmp_path):
     monkeypatch.setenv("KASALIX_LOCAL_ENGINE", "kasalix")
     monkeypatch.delenv("KASALIX_ENGINE_URL", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("KASALIX_ENGINE_CONTEXT", raising=False)
     descriptor = tmp_path / "KasalixAiEngine" / "connection.json"
     descriptor.parent.mkdir()
     descriptor.write_text(json.dumps({"apiVersion": 1, "instanceId": "engine-a", "baseUrl": "http://127.0.0.1:18087"}))
@@ -98,6 +100,57 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
     assert messages[-1] == {"role": "system", "content": "Next action reminder"}
     assert result["finishReason"] == "length" and result["tokensPerSecond"] == 20
     assert calls[-1] == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_schema", [False, True])
+async def test_koding_reads_a_file_and_continues_through_kasalix(engine, monkeypatch, tmp_path, reject_schema):
+    model = {"id": "model.gguf"}
+    ready = {"apiVersion": 1, "instanceId": "engine-a", "phase": "ready", "model": model,
+             "context": 4096, "activeContext": 4096}
+    (tmp_path / "sample.txt").write_text("Fixture contents", encoding="utf-8")
+    formats = []
+    tool_results = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json=ready)
+        if request.url.path == "/api/models":
+            return httpx.Response(200, json={"models": [model]})
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        response_format = body.get("response_format")
+        formats.append(response_format)
+        if len(formats) == 1:
+            assert response_format["type"] == "json_schema"
+            schema = response_format["json_schema"]["schema"]
+            read_args = next(branch["properties"]["args"] for branch in schema["oneOf"]
+                             if branch["properties"].get("tool", {}).get("const") == "read_file")
+            assert read_args["required"] == ["path"] and not read_args["additionalProperties"]
+            if reject_schema:
+                return httpx.Response(400, json={"error": {"message": "Unsupported JSON schema format"}})
+        else:
+            assert bool(response_format) is not reject_schema
+        if not tool_results:
+            reply = {"tool": "read_file", "args": {"path": "sample.txt"}}
+            if response_format:
+                reply["action"] = "tool"
+            finish = "length" if response_format else "stop"
+        else:
+            assert any("Fixture contents" in message["content"] for message in body["messages"])
+            reply = {"action": "final", "message": "I read the sample file."} if response_format else "I read the sample file."
+            finish = "stop"
+        content = json.dumps(reply) if isinstance(reply, dict) else reply
+        event = json.dumps({"choices": [{"delta": {"content": content}, "finish_reason": finish}]})
+        return httpx.Response(200, content=f"data: {event}\n\ndata: [DONE]\n\n")
+
+    mock_engine(monkeypatch, handle)
+    answer = await agent.run_agent_loop({"model": model["id"], "workspacePath": str(tmp_path), "autoApply": True,
+        "messages": [{"role": "user", "content": "Read sample.txt and tell me what it contains."}],
+        "callbacks": {"onToolResult": tool_results.append}})
+    assert len(tool_results) == 1 and tool_results[0]["ok"]
+    assert len(formats) == (3 if reject_schema else 2)
+    assert "I read the sample file." in answer
 
 
 @pytest.mark.asyncio

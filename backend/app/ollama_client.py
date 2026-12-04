@@ -461,7 +461,7 @@ async def stream_chat(
     opts = options or StreamOptions()
     if uses_kasalix_engine():
         result = await _kasalix_chat(model, messages, on_chunk, opts)
-        if result["finishReason"] == "length":
+        if result["finishReason"] == "length" and opts.output_format is None:
             on_chunk("\n\n_The engine reached its output limit._")
         return
     body: dict[str, Any] = {

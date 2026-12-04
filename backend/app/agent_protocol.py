@@ -150,19 +150,23 @@ def normalize_native_calls(calls: list[dict[str, Any]], permitted: set[str]) -> 
 
 
 def structured_action_schema(permitted: set[str]) -> dict[str, Any]:
-    """A constrained envelope; tool-specific arguments are checked separately."""
-    permitted = permitted.intersection(TOOL_ARGUMENTS)
-    properties: dict[str, Any] = {}
-    for name in permitted:
-        if name not in TOOL_ARGUMENTS:
-            continue
+    """Constrain each action to the arguments its selected tool accepts."""
+    tool_actions = []
+    for name in sorted(permitted.intersection(TOOL_ARGUMENTS)):
         required, optional = TOOL_ARGUMENTS[name]
-        for key, schema in {**required, **optional}.items():
-            if key in properties and properties[key] != schema:
-                raise ValueError(f"Conflicting schemas for argument: {key}")
-            properties[key] = schema
+        tool_actions.append({
+            "type": "object",
+            "properties": {
+                "action": {"const": "tool"},
+                "tool": {"const": name},
+                "args": {"type": "object", "properties": {**required, **optional},
+                         "required": list(required), "additionalProperties": False},
+            },
+            "required": ["action", "tool", "args"],
+            "additionalProperties": False,
+        })
     return {"oneOf": [
-        {"type": "object", "properties": {"action": {"const": "tool"}, "tool": {"type": "string", "enum": sorted(permitted)}, "args": {"type": "object", "properties": properties, "additionalProperties": False}}, "required": ["action", "tool", "args"], "additionalProperties": False},
+        *tool_actions,
         {"type": "object", "properties": {"action": {"const": "final"}, "message": {"type": "string"}}, "required": ["action", "message"], "additionalProperties": False},
         {"type": "object", "properties": {"action": {"const": "question"}, "question": {"type": "string"}}, "required": ["action", "question"], "additionalProperties": False},
     ]}
@@ -176,7 +180,8 @@ def normalize_structured_action(raw: str, permitted: set[str]) -> dict[str, Any]
     if not isinstance(data, dict):
         raise ValueError("Response must be an object")
     action = data.get("action")
-    if action == "tool" and set(data) == {"action", "tool", "args"}:
+    keys = set(data)
+    if keys == {"tool", "args"} or (action == "tool" and keys == {"action", "tool", "args"}):
         call = normalize_native_calls([{"function": {"name": data["tool"], "arguments": data["args"]}}], permitted)[0]
         return {"action": "tool", "call": call}
     if action == "final" and set(data) == {"action", "message"} and isinstance(data["message"], str) and data["message"].strip():

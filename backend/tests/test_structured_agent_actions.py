@@ -10,11 +10,14 @@ from app.agent_protocol import normalize_structured_action, structured_action_sc
 def test_structured_actions_are_validated():
     permitted = {"read_file"}
     assert normalize_structured_action('{"action":"tool","tool":"read_file","args":{"path":"x"}}', permitted)["call"]["tool"] == "read_file"
+    assert normalize_structured_action('{"tool":"read_file","args":{"path":"x"}}', permitted)["call"]["tool"] == "read_file"
     assert normalize_structured_action('{"action":"question","question":"Which file?"}', permitted) == {"action": "final", "message": "Which file?"}
     assert normalize_structured_action('{"action":"final","message":"Hello"}', permitted)["message"] == "Hello"
     assert len(structured_action_schema(permitted)["oneOf"]) == 3
     assert "path" in structured_action_schema(permitted)["oneOf"][0]["properties"]["args"]["properties"]
-    for invalid in ('{"action":"tool","tool":"read_file","args":{}}', '{"action":"tool","tool":"write_file","args":{}}', '{"action":"final","message":""}', 'not json'):
+    for invalid in ('{"action":"tool","tool":"read_file","args":{}}', '{"action":"tool","tool":"write_file","args":{}}',
+                    '{"tool":"read_file","args":{}}', 'Example: {"tool":"read_file","args":{"path":"x"}}',
+                    '{"action":"final","message":""}', 'not json'):
         with pytest.raises(ValueError):
             normalize_structured_action(invalid, permitted)
 
