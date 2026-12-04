@@ -226,8 +226,8 @@ MAX_HISTORY = 40                   # bounded tool-loop history
 GAME_VERIFY_CAP = 8                # automatic headless game replays per run
 
 
-def action_limits(root: str) -> tuple[float, int]:
-    """Per-workspace wall-clock deadline and number of action retries."""
+def action_limits(root: str, preferences: dict[str, Any] | None = None) -> tuple[float, int]:
+    """Resolve client preferences over the workspace defaults."""
     timeout, retries = 180.0, 2
     try:
         config = json.loads((Path(root) / ".agent-config.json").read_text(encoding="utf-8"))
@@ -239,6 +239,13 @@ def action_limits(root: str) -> tuple[float, int]:
             retries = max(0, min(configured_retries, 4))
     except (OSError, ValueError, AttributeError):
         pass
+    if isinstance(preferences, dict):
+        client_timeout = preferences.get("modelIdleTimeoutSeconds")
+        client_retries = preferences.get("actionRetryLimit")
+        if type(client_timeout) is int and (client_timeout == 0 or 5 <= client_timeout <= 1800):
+            timeout = float(client_timeout)
+        if type(client_retries) is int and 0 <= client_retries <= 4:
+            retries = client_retries
     return timeout, retries
 
 
@@ -295,6 +302,7 @@ async def stream_chat_with_retry(
     last_err: BaseException | None = None
     signal: asyncio.Event | None = opts.get("signal")
     round_meta = opts.get("roundMeta")
+    on_progress = opts.get("onModelProgress")
     for attempt in range(1, max_attempts + 1):
         if isinstance(round_meta, dict):
             round_meta.pop("finishReason", None)
@@ -309,6 +317,8 @@ async def stream_chat_with_retry(
 
         def content_tap(chunk: str) -> None:
             nonlocal preparing_shown
+            if chunk and on_progress:
+                on_progress()
             if not preparing_shown:
                 preparing_shown = True
                 if opts.get("actionRound"):
@@ -316,6 +326,8 @@ async def stream_chat_with_retry(
             buffered.append(chunk)
 
         def thinking_tap(t: str) -> None:
+            if t and on_progress:
+                on_progress()
             buffered_thinking.append(t)
             if live_thinking:
                 try:
@@ -338,6 +350,7 @@ async def stream_chat_with_retry(
                     # ones left visible on the message.
                     on_metrics=(opts.get("callbacks") or {}).get("onMetrics"),
                     on_finish_reason=(lambda reason: round_meta.update(finishReason=reason)) if isinstance(round_meta, dict) else None,
+                    on_tool_delta=on_progress,
                 )
             schemas = opts.get("toolSchemas")
             protocol = opts.get("protocolState") or {"mode": "native" if schemas else "text"}
@@ -408,6 +421,33 @@ async def stream_chat_with_retry(
             log_info(f"[agent] Transient model error ({e}) — retry {attempt}/{max_attempts - 1} in {delay}ms")
             await asyncio.sleep(delay / 1000)
     raise RuntimeError(f"streamChatWithRetry exhausted retries: {last_err}")
+
+
+class ModelIdleTimeout(TimeoutError):
+    """The agent's idle watchdog expired while waiting for model output."""
+
+
+async def stream_agent_action(
+    opts: dict[str, Any], messages: list[dict[str, str]], on_chunk: Callable[[str], None],
+    on_thinking: Callable[[str], None], idle_timeout: float,
+) -> str:
+    if idle_timeout == 0:
+        return await stream_chat_with_retry(opts, messages, on_chunk, on_thinking)
+
+    loop = asyncio.get_running_loop()
+    watchdog = asyncio.timeout(idle_timeout)
+
+    def reset_deadline() -> None:
+        if not watchdog.expired():
+            watchdog.reschedule(loop.time() + idle_timeout)
+
+    try:
+        async with watchdog:
+            return await stream_chat_with_retry({**opts, "onModelProgress": reset_deadline}, messages, on_chunk, on_thinking)
+    except TimeoutError as error:
+        if watchdog.expired():
+            raise ModelIdleTimeout from error
+        raise
 
 
 # ─── Context budget ─────────────────────────────────────────────────────
@@ -3111,8 +3151,9 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
         pass
     schemas = native_tool_schemas(available_tools(auto_apply))
     protocol_state = {"mode": "native" if native_tools else "structured" if not opts.get("cloudEndpoint") else "text"}
-    action_timeout, action_retry_limit = action_limits(root)
-    _cb(opts, "onNarration", f"Tool-call mode: {protocol_state['mode']}. Action timeout: {action_timeout:g}s.")
+    idle_timeout, action_retry_limit = action_limits(root, opts.get("kodingActionSettings"))
+    idle_label = f"{idle_timeout:g}s" if idle_timeout else "off"
+    _cb(opts, "onNarration", f"Tool-call mode: {protocol_state['mode']}. Model idle timeout: {idle_label}.")
     if protocol_state["mode"] == "native":
         base_prompt = build_native_system_prompt(root, user_name or "a user")
     elif protocol_state["mode"] == "structured":
@@ -3205,7 +3246,8 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 {"role": "user", "content": last_user_msg + "\n\nCRITICAL: Output EXACTLY 2-5 numbered steps, each line like \"1. Short step description\" — nothing else. Example:\n1. Create the player class\n2. Add collision detection\n3. Write the game loop\nDo NOT write code, do NOT write prose, do NOT explain, do NOT repeat the numbers twice. ONLY output the numbered steps."},
             ]
             plan_chunks: list[str] = []
-            await asyncio.wait_for(stream_chat_with_retry(opts, plan_prompt, plan_chunks.append, lambda _t: None), timeout=action_timeout)
+            await stream_agent_action({**opts, "actionRetryLimit": action_retry_limit}, plan_prompt, plan_chunks.append,
+                                      lambda _t: None, idle_timeout)
             plan_raw = "".join(plan_chunks)
             plan_lines = [l.strip() for l in plan_raw.split("\n") if re.match(r"^\s*(?:\d+\s*[.)\]]?\s+\S|[-*•]\s+\S)", l.strip()) and len(l.strip()) <= 160]
             if len(plan_lines) < 2:
@@ -3217,9 +3259,10 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 await session_log.log_plan(plan_text)
                 log_info(f"[agent] Plan: {plan_text[:200]}")
                 _cb(opts, "onPlan", plan_text)
-        except asyncio.TimeoutError:
+        except ModelIdleTimeout:
             if plan_mode == "on":
-                message = f"Planning timed out after {action_timeout:g} seconds. Try a faster model or increase actionTimeoutSeconds in .agent-config.json."
+                message = (f"Planning stopped after {idle_timeout:g} seconds without model output. "
+                           "Adjust the model idle timeout in [Koding Advanced](#koding-advanced).")
                 await session_log.log_message("assistant", message)
                 await session_log.end()
                 _cb(opts, "onStage", "agent:done")
@@ -3423,12 +3466,13 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             thinking_chunks: list[str] = []
             round_meta: dict[str, Any] = {}
             try:
-                await asyncio.wait_for(stream_chat_with_retry({**opts, "think": False if compact_action else opts.get("think"),
+                await stream_agent_action({**opts, "think": False if compact_action else opts.get("think"),
                     "toolSchemas": schemas, "protocolState": protocol_state,
-                    "roundMeta": round_meta, "actionRetryLimit": action_retry_limit, "actionRound": True}, bounded, chunks.append, thinking_chunks.append), timeout=action_timeout)
-            except asyncio.TimeoutError:
-                message = (f"I stopped waiting after {action_timeout:g} seconds for the model to produce an action. "
-                    "No unfinished tool call was executed. Try a faster coding model or increase actionTimeoutSeconds in .agent-config.json.")
+                    "roundMeta": round_meta, "actionRetryLimit": action_retry_limit, "actionRound": True},
+                    bounded, chunks.append, thinking_chunks.append, idle_timeout)
+            except ModelIdleTimeout:
+                message = (f"I stopped waiting after {idle_timeout:g} seconds without model output and cancelled the unfinished action. "
+                           "Adjust the model idle timeout in [Koding Advanced](#koding-advanced).")
                 await session_log.log_message("assistant", message)
                 await session_log.end()
                 _cb(opts, "onStage", "agent:done")

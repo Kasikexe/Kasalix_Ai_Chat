@@ -388,6 +388,7 @@ async def chat_route(request: Request) -> Any:
                             "top_p": top_p,
                             "max_tokens": max_tokens,
                             "toolPermission": tool_permission,
+                            "kodingActionSettings": body.get("kodingActionSettings"),
                         }
                     )
 

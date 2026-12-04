@@ -7,6 +7,7 @@ import 'highlight.js/styles/github-dark.css';
 import { Check, Copy, Download, User, Bot, FileCode, RefreshCw, Pencil, X, Save, FilePlus2, Trash2, GitBranch, Code2, FileText, Layers, Loader2, ImageIcon, ZoomIn, Brain, ChevronDown, MessageSquare, Timer, Palette, Sparkles, Wrench, Hourglass, CheckCircle2, Globe, BookOpen, ClipboardList, FolderOpen, Settings2, Scissors, PenLine, Play, FileDiff, FolderPlus, Link2, Ruler, Eye, HelpCircle, Cloud, CloudOff, Search, Gauge, Terminal, Gamepad2, type LucideIcon } from 'lucide-react';
 import type { Message as MessageType, TimelineEvent } from '../types';
 import { openExternal } from '../utils/openExternal';
+import { OPEN_KODING_ADVANCED } from '../utils/kodingActionSettings';
 import { api } from '../services/api';
 import { ImageLightbox } from './ImageLightbox';
 import { useImageSrc } from '../hooks/useImageSrc';
@@ -715,7 +716,11 @@ export const Message = memo(function Message({ message, isStreaming, stage, live
  const handleClick = (e: React.MouseEvent) => {
  if (!safeHref) return;
  e.preventDefault();
+ if (safeHref === '#koding-advanced') {
+ window.dispatchEvent(new Event(OPEN_KODING_ADVANCED));
+ } else {
  openExternal(safeHref);
+ }
  };
  return <a href={safeHref} onClick={handleClick} className="underline text-blue-400 hover:text-blue-300">{children}</a>;
  },

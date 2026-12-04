@@ -49,13 +49,18 @@ user's permissions; restricted permission modes do not run them automatically.
 
 KODING selects native tool calls when available, tries structured actions for
 local models, and falls back to text calls when necessary. The timeline shows
-the selected mode and when a retry occurs. Each model action has a 180-second
-wall-clock limit by default, with up to two retries after unusable actions.
-The timeout includes model loading and generation, but not tool execution or
-approval waits. An unfinished tool call is never executed on timeout.
+the selected mode and when a retry occurs. By default, Koding stops a model
+action after 180 seconds without output. Streamed thinking, text, and native
+tool calls reset the timer. Koding retries unusable actions up to two times
+by default and discards unfinished calls when the model goes idle.
 
-For a slower model or a different retry budget, add or edit
-`.agent-config.json` in the workspace root:
+Open **Advanced** in the desktop Koding toolbar to change **Model idle
+timeout** or **Action retries**. **Off** disables the model idle timer. **Stop**
+still cancels the run. Tool execution and approval waits keep their own limits.
+Client preferences apply to the next run and override the workspace defaults
+when set.
+
+Keep workspace defaults in `.agent-config.json` at the workspace root.
 
 ```json
 {
@@ -64,8 +69,8 @@ For a slower model or a different retry budget, add or edit
 }
 ```
 
-Timeouts are clamped to 5–1800 seconds and retries to 0–4. These settings are
-per workspace. Keep existing fields in the file if it already exists.
+Workspace timeouts are clamped to 5–1800 seconds and retries to 0–4. Keep
+existing fields when updating a workspace file.
 
 In **Settings → Koding → Test model tool calling**, run a harmless synthetic
 call against the assigned coding model or a model you enter. No tool is

@@ -1,3 +1,4 @@
+import { loadKodingActionSettings } from '../utils/kodingActionSettings';
 import type { Conversation, ConversationMode, Message, OllamaModel, FileEntry, MemoryData, SearchSource, PluginMode } from '../types';
 
 export interface ToolCallingTest {
@@ -816,6 +817,7 @@ streamChat(
         autoApply: autoApply === true,
         planMode: planMode || 'off',
         toolPermission: toolPermission || 'auto',
+        kodingActionSettings: mode === 'agent' ? loadKodingActionSettings() : undefined,
       }),
       signal: controller.signal,
     }));

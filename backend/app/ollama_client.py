@@ -163,7 +163,7 @@ def convert_messages_for_ollama(messages: list[Message | ToolLoopMessage]) -> li
 class StreamOptions:
     __slots__ = (
         "signal", "temperature", "top_p", "max_tokens", "think",
-        "on_thinking", "base_url", "api_key", "on_metrics", "output_format", "on_finish_reason",
+        "on_thinking", "base_url", "api_key", "on_metrics", "output_format", "on_finish_reason", "on_tool_delta",
     )
 
     def __init__(
@@ -179,6 +179,7 @@ class StreamOptions:
         on_metrics: Callable[[dict[str, int]], None] | None = None,
         output_format: dict[str, Any] | str | None = None,
         on_finish_reason: Callable[[str], None] | None = None,
+        on_tool_delta: Callable[[], None] | None = None,
     ) -> None:
         self.signal = signal
         self.temperature = temperature
@@ -191,6 +192,7 @@ class StreamOptions:
         self.on_metrics = on_metrics
         self.output_format = output_format
         self.on_finish_reason = on_finish_reason
+        self.on_tool_delta = on_tool_delta
 
 
 def _build_options(opts: StreamOptions, body: dict[str, Any]) -> None:
@@ -409,7 +411,9 @@ async def _stream_response(
                                     raise GenerationRepetitionError("The model got stuck repeating itself (degeneration). The run was aborted early — try rephrasing, lower the temperature, or switch to a stronger model.")
                             if on_chunk:
                                 on_chunk(msg["content"])
-                        if collect_tool_calls and isinstance(msg.get("tool_calls"), list):
+                        if collect_tool_calls and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+                            if opts.on_tool_delta:
+                                opts.on_tool_delta()
                             for tc in msg["tool_calls"]:
                                 if tc and tc.get("function", {}).get("name"):
                                     tool_calls.append(tc)

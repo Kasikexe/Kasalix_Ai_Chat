@@ -1155,6 +1155,7 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
                 "top_p": top_p,
                 "max_tokens": max_tokens,
                 "extraContext": memory_context or None,
+                "kodingActionSettings": opts.get("kodingActionSettings"),
             }
         )
 
