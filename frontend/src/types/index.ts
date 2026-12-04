@@ -76,8 +76,8 @@ export interface OllamaModel {
   size?: number;
   modified_at?: string;
   digest?: string;
-  /** Whether the model family supports the think flag (qwen3, deepseek-r1, etc.) */
-  supportsThinking?: boolean;
+  /** Provider-reported thinking support. Null means the capability is unknown. */
+  supportsThinking?: boolean | null;
   details?: {
     format?: string;
     family?: string;

@@ -219,10 +219,10 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  setLocalUser(user);
  }, [user]);
 
- // Load thinking capability once from the backend's model list.
+ // Refresh capabilities after returning from the Engine or Server App.
  useEffect(() => {
  let cancelled = false;
- (async () => {
+ const loadModelSupport = async () => {
  try {
  const list = await api.getModels();
  if (cancelled) return;
@@ -232,8 +232,13 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  } catch {
  // Server offline — unknown models default to supported below.
  }
- })();
- return () => { cancelled = true; };
+ };
+ void loadModelSupport();
+ window.addEventListener('focus', loadModelSupport);
+ return () => {
+ cancelled = true;
+ window.removeEventListener('focus', loadModelSupport);
+ };
  }, []);
 
  // Unknown / not-yet-installed models default to supported so the toggle

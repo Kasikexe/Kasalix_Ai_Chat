@@ -61,6 +61,8 @@ async def model_usage_map() -> dict:
 async def list_models() -> dict:
     try:
         models = await get_models()
+        if uses_kasalix_engine():
+            return {"models": models}
         enriched = []
         for m in models:
             name = m.get("name") or m.get("model") or ""

@@ -4,9 +4,10 @@ import json
 import httpx
 import pytest
 
-from app import agent, kasalix_client
+from app import agent, capabilities, kasalix_client
 from app.model_assignments import get_kasalix_assignments
 from app.ollama_client import StreamOptions, stream_chat_with_tools
+from app.routes.models import list_models
 
 
 @pytest.fixture
@@ -100,6 +101,72 @@ async def test_stream_uses_exact_id_and_settings_and_preserves_finish_reason(eng
     assert messages[-1] == {"role": "system", "content": "Next action reminder"}
     assert result["finishReason"] == "length" and result["tokensPerSecond"] == 20
     assert calls[-1] == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_models_use_reported_thinking_capability_without_starting_a_probe(engine, monkeypatch):
+    models = [
+        {"id": "MiniCPM-V-4.7.gguf", "supportsThinking": True},
+        {"id": "qwen3.gguf", "supportsThinking": False},
+        {"id": "old.gguf"},
+    ]
+
+    def handle(request):
+        assert request.method == "GET"
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"apiVersion": 1, "instanceId": "engine-a"})
+        assert request.url.path == "/api/models"
+        return httpx.Response(200, json={"models": models})
+
+    mock_engine(monkeypatch, handle)
+    response = await list_models()
+    assert {model["name"]: model["supportsThinking"] for model in response["models"]} == {
+        "MiniCPM-V-4.7.gguf": True, "qwen3.gguf": False, "old.gguf": None,
+    }
+    assert await capabilities.supports_thinking("MiniCPM-V-4.7.gguf") is True
+    assert await capabilities.supports_thinking("qwen3.gguf") is False
+    assert await capabilities.supports_thinking("old.gguf") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reported", "probe_status", "probe_result", "request_thinking", "expected"), [
+    (True, None, None, True, True),
+    (False, None, None, True, None),
+    (None, 200, True, True, True),
+    (None, 200, False, True, None),
+    (None, 200, None, True, False),
+    (None, 409, None, True, False),
+    (None, 502, None, True, False),
+    (None, None, None, False, False),
+])
+async def test_unknown_thinking_is_probed_only_after_selection(engine, monkeypatch, reported, probe_status, probe_result,
+                                                               request_thinking, expected):
+    model = {"id": "model.gguf", "supportsThinking": reported}
+    state = {"apiVersion": 1, "instanceId": "engine-a", "phase": "idle", "model": None}
+    posts = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json=state)
+        if request.url.path == "/api/models":
+            return httpx.Response(200, json={"models": [model]})
+        posts.append(request.url.path)
+        body = json.loads(request.content)
+        if request.url.path == "/api/model":
+            state.update(phase="ready", model=model, context=4096, activeContext=4096)
+            return httpx.Response(202, json=state)
+        if request.url.path == "/api/models/thinking":
+            assert state["phase"] == "ready" and body == {"model": model["id"]}
+            assert probe_status is not None
+            return httpx.Response(probe_status, json={"model": model["id"], "supportsThinking": probe_result})
+        assert request.url.path == "/v1/chat/completions"
+        assert (body.get("chat_template_kwargs") or {}).get("enable_thinking") is expected
+        return httpx.Response(200, content="data: [DONE]\n\n")
+
+    mock_engine(monkeypatch, handle)
+    await kasalix_client.generate(model["id"], [{"role": "user", "content": "Hi"}], None,
+                                  StreamOptions(think=request_thinking), 4096)
+    assert posts == ["/api/model", *(["/api/models/thinking"] if probe_status else []), "/v1/chat/completions"]
 
 
 @pytest.mark.asyncio

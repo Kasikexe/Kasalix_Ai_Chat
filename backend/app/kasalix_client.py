@@ -92,10 +92,32 @@ async def _models(client: httpx.AsyncClient) -> list[dict]:
     return [m for m in response.json().get("models", []) if m.get("id") and not m.get("error")]
 
 
+def _thinking_capability(entry: dict) -> bool | None:
+    value = entry.get("supportsThinking")
+    return value if isinstance(value, bool) else None
+
+
 async def get_models() -> list[dict]:
     async with _connect() as (client, _):
         return [{**m, "name": m["id"], "model": m["id"], "size": m.get("bytes", 0),
-                 "provider": "kasalix"} for m in await _models(client)]
+                 "provider": "kasalix", "supportsThinking": _thinking_capability(m)} for m in await _models(client)]
+
+
+async def supports_thinking(model: str) -> bool | None:
+    async with _connect() as (client, _):
+        entry = next((entry for entry in await _models(client) if entry["id"] == model), {})
+        return _thinking_capability(entry)
+
+
+async def _probe_thinking(client: httpx.AsyncClient, model: str) -> bool | None:
+    try:
+        response = await client.post("/api/models/thinking", json={"model": model}, timeout=35)
+        if not response.is_success:
+            return None
+        data = response.json()
+    except (httpx.TransportError, ValueError):
+        return None
+    return _thinking_capability(data) if isinstance(data, dict) and data.get("model") == model else None
 
 
 def _messages(messages: list[dict], vision: bool) -> list[dict]:
@@ -166,14 +188,24 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
                           or ((status.get("model") or {}).get("id") == model and status.get("vision"))))
             wire_messages = _messages(messages, vision)
             status = await _ready(client, status, model, context, vision)
+            loaded_model = status["model"]
+            reports_thinking = "supportsThinking" in entry or "supportsThinking" in loaded_model
+            thinking = _thinking_capability(loaded_model)
+            if thinking is None:
+                thinking = _thinking_capability(entry)
+            if opts.think is True and thinking is None and reports_thinking:
+                thinking = await _probe_thinking(client, model)
             # A configured server maximum also supplies the default for clients without a limit.
             configured = os.environ.get("KASALIX_ENGINE_MAX_OUTPUT_TOKENS", "")
             maximum = int(configured) if re.fullmatch(r"[1-9][0-9]{0,5}", configured) else None
             requested = opts.max_tokens if type(opts.max_tokens) is int and opts.max_tokens > 0 else maximum or 1024
             max_output = max(1, min(requested, maximum or requested, status["activeContext"] - 1))
             body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
-                    "max_tokens": max_output,
-                    "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": opts.think is True}}
+                    "max_tokens": max_output, "cache_prompt": True}
+            if thinking is not False:
+                # Older engines accept the flag but do not expose capability metadata.
+                can_enable_thinking = thinking is True or not reports_thinking
+                body["chat_template_kwargs"] = {"enable_thinking": opts.think is True and can_enable_thinking}
             if isinstance(opts.output_format, dict):
                 body["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": "chat_response", "schema": opts.output_format,

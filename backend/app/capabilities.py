@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from . import kasalix_client
 from .config import get_data_dir, ollama_base_url, uses_kasalix_engine
 from .logger import error as log_error, info as log_info
 
@@ -309,9 +310,9 @@ def _fallback_thinking(model: str) -> bool:
     return any(m in lower for m in FALLBACK_THINKING_MODELS)
 
 
-async def get_model_capabilities(model: str) -> dict[str, bool]:
+async def get_model_capabilities(model: str) -> dict[str, bool | None]:
     if uses_kasalix_engine():
-        return {"thinking": _fallback_thinking(model), "tools": False}
+        return {"thinking": await _kasalix_thinking(model), "tools": False}
     cached = _caps_cache.get(model)
     if cached:
         return cached
@@ -383,12 +384,19 @@ async def mark_thinking_unsupported(model: str) -> None:
     await save_cache()
 
 
-async def supports_thinking_fast(model: str) -> bool:
+async def _kasalix_thinking(model: str) -> bool | None:
+    try:
+        return await kasalix_client.supports_thinking(model)
+    except (kasalix_client.EngineError, ValueError):
+        return None
+
+
+async def supports_thinking_fast(model: str) -> bool | None:
     """Cached or name-fallback only — NEVER blocks on a probe. Used by
     /api/models so listing models stays instant; a background probe fills
     the cache for next time."""
     if uses_kasalix_engine():
-        return _fallback_thinking(model)
+        return await _kasalix_thinking(model)
     await load_cache()
     cached = _caps_cache.get(model)
     if cached:
@@ -399,12 +407,14 @@ async def supports_thinking_fast(model: str) -> bool:
 
 async def supports_tools(model: str) -> bool:
     try:
-        return (await get_model_capabilities(model))["tools"]
+        return bool((await get_model_capabilities(model))["tools"])
     except Exception:  # noqa: BLE001
         return _fallback_tools(model)
 
 
-async def supports_thinking(model: str) -> bool:
+async def supports_thinking(model: str) -> bool | None:
+    if uses_kasalix_engine():
+        return await _kasalix_thinking(model)
     try:
         return (await get_model_capabilities(model))["thinking"]
     except Exception:  # noqa: BLE001

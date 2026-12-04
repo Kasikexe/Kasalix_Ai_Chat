@@ -1161,7 +1161,7 @@ function renderModelsGrid() {
   // The dedicated Chat (Thinking) card only matters when the base Chat model
   // can't think — when Chat supports thinking, the toggle just flips the flag
   // on that same model and there's nothing extra to configure.
-  const chatSupportsThinking = !!installedModels.find((m) => m.name === localAssignments.chat)?.supportsThinking;
+  const chatSupportsThinking = installedModels.find((m) => m.name === localAssignments.chat)?.supportsThinking;
   const visibleKeys = MODEL_KEYS.filter((k) => k !== 'chat_thinking' || !chatSupportsThinking);
 
   // ── Local section ──────────────────────────────
@@ -1175,11 +1175,13 @@ function renderModelsGrid() {
         const size = m.details && m.details.parameter_size
           ? `<span class="chip-size">${esc(m.details.parameter_size)}</span>`
           : '';
-        const noThink = (key === 'chat' || key === 'chat_thinking') && m.supportsThinking === false;
-        return `<button class="model-chip${sel ? ' selected' : ''}" data-key="${key}" data-model="${esc(m.name)}">${esc(m.label || m.name)}${noThink ? '<span class="chip-nothink">no thinking</span>' : ''}${size}</button>`;
+        const thinkingLabel = key === 'chat' || key === 'chat_thinking'
+          ? m.supportsThinking === false ? 'no thinking' : m.supportsThinking === null ? 'thinking unknown' : ''
+          : '';
+        return `<button class="model-chip${sel ? ' selected' : ''}" data-key="${key}" data-model="${esc(m.name)}">${esc(m.label || m.name)}${thinkingLabel ? `<span class="chip-nothink">${thinkingLabel}</span>` : ''}${size}</button>`;
       })
       .join('');
-    const thinkingNote = key === 'chat' && cur && !installedModels.find((m) => m.name === cur)?.supportsThinking
+    const thinkingNote = key === 'chat' && cur && chatSupportsThinking === false
       ? '<div class="model-note">This model has no thinking mode — a separate Thinking model below is used while the Thinking toggle is on.</div>'
       : '';
     const thinkingRoleNote = key === 'chat_thinking'

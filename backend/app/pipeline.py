@@ -1051,8 +1051,8 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
     if (
         think
         and not is_agent_mode
-        and await model_installed_locally(model)
-        and not (await _supports_thinking(model))
+        and (uses_kasalix_engine() or await model_installed_locally(model))
+        and (await _supports_thinking(model)) is False
     ):
         resolved = await get_resolved_model("chat_thinking")
         if resolved["model"] and resolved["model"] != model:

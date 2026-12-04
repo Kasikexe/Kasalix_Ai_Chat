@@ -57,7 +57,7 @@ def invalidate_num_ctx_cache() -> None:
     _num_ctx_cache = None
 
 
-async def model_supports_thinking(model_name: str) -> bool:
+async def model_supports_thinking(model_name: str) -> bool | None:
     return await supports_thinking(model_name)
 
 
