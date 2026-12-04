@@ -294,7 +294,10 @@ async def stream_chat_with_retry(
     max_attempts = int(opts.get("actionRetryLimit", 2)) + 1
     last_err: BaseException | None = None
     signal: asyncio.Event | None = opts.get("signal")
+    round_meta = opts.get("roundMeta")
     for attempt in range(1, max_attempts + 1):
+        if isinstance(round_meta, dict):
+            round_meta.pop("finishReason", None)
         buffered: list[str] = []
         buffered_thinking: list[str] = []
         # Live passthrough: thinking is ALSO forwarded to the client the moment
@@ -334,6 +337,7 @@ async def stream_chat_with_retry(
                     # its tok/s badge, so the FINAL iteration's stats are the
                     # ones left visible on the message.
                     on_metrics=(opts.get("callbacks") or {}).get("onMetrics"),
+                    on_finish_reason=(lambda reason: round_meta.update(finishReason=reason)) if isinstance(round_meta, dict) else None,
                 )
             schemas = opts.get("toolSchemas")
             protocol = opts.get("protocolState") or {"mode": "native" if schemas else "text"}
@@ -2878,7 +2882,7 @@ def parse_pseudo_tool_calls(raw: str) -> list[dict[str, Any]]:
     return results
 
 
-def extract_tool_calls(raw: str) -> list[dict[str, Any]]:
+def extract_tool_calls(raw: str, *, complete_only: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     trimmed = raw.strip()
     search_start = 0
@@ -2889,13 +2893,20 @@ def extract_tool_calls(raw: str) -> list[dict[str, Any]]:
         span = balanced_json_object_at(trimmed, start)
         if span is not None:
             end, candidate = span
-            call = tool_call_from_dict(parse_json_object(candidate))
+            if complete_only:
+                try:
+                    payload = json.loads(candidate)
+                except json.JSONDecodeError:
+                    payload = None
+            else:
+                payload = parse_json_object(candidate)
+            call = tool_call_from_dict(payload)
             if call:
                 results.append(call)
                 search_start = end + 1
                 continue
         search_start = start + 1
-    if results:
+    if results or complete_only:
         return results
     # Last-ditch salvage for calls no JSON parser can recover (unescaped
     # quotes inside content, truncated output) — beats burning a retry
@@ -2908,6 +2919,16 @@ def extract_tool_calls(raw: str) -> list[dict[str, Any]]:
     if pseudo:
         return pseudo
     return parse_xml_tool_calls(raw)
+
+
+def looks_like_tool_call(raw: str) -> bool:
+    return bool(re.search(
+        r'\{\s*"(?:tool|name)"\s*:\s*"[a-z_]+"|\{\s*"?(?:args|arguments)"?\s*:'
+        r'|"(?:args|arguments)"\s*:\s*\{\s*"(?:path|command|query|content|from|to|pattern)"'
+        r'|\[\s*["\']?[a-z_][a-z0-9_]*["\']?\s*[,\{\]]'
+        r'|\b[a-z_][a-z0-9_]*\s*\(\s*["\']?(?:path|command|query|code|url|pattern|old_string)["\']?\s*[=:]',
+        raw, re.I,
+    ))
 
 
 def to_native_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2976,6 +2997,7 @@ def build_structured_system_prompt(workspace_path: str, user_name: str, schemas:
     return (build_native_system_prompt(workspace_path, user_name)
         + '\nRespond with exactly one JSON object: {"action":"tool","tool":"name","args":{...}}, '
           '{"action":"final","message":"..."}, or {"action":"question","question":"..."}. '
+          'Keep each call small enough to finish in one reply. Create or edit large files in short sections. '
           'Use a tool when work remains; do not claim to have acted without a tool result.\nAvailable tools:\n'
         + "\n".join(tools))
 
@@ -2994,6 +3016,7 @@ def build_system_prompt(workspace_path: str, user_name: str, auto_apply: bool) -
     return (f"You are Koding, a coding agent helping {user_name} in {workspace_path}.\n"
         f"Available workspace tools:\n{tool_list}\n\n{availability}\n"
         'When using a tool, respond with one JSON object like {"tool":"read_file","args":{"path":"src/main.py"}}. '
+        'Keep each call small enough to finish in one reply. Create or edit large files in short sections. '
         f"{edit_guidance}"
         "Respect workspace rules. "
         "If no tool is needed, answer normally or ask the user a question in your final response. "
@@ -3243,13 +3266,20 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
     user_wants_deletion = bool(re.search(r"\b(delet?e|remove|get rid of|clean up)\b", last_user_msg, re.I))
     malformed_tool_calls = 0
     action_failures = 0
+    output_recovery_used = False
+    compact_action = False
 
-    async def action_failed(reason: str, notice: str | None = None) -> str | None:
-        nonlocal action_failures
+    async def action_failed(reason: str, notice: str | None = None, *, cutoff: bool = False) -> str | None:
+        nonlocal action_failures, output_recovery_used
         action_failures += 1
         if action_failures <= action_retry_limit:
             _cb(opts, "onStage", "agent:retry")
             _cb(opts, "onNotice" if notice else "onNarration", f"{notice or reason} Retrying action ({action_failures}/{action_retry_limit}).")
+            return None
+        if cutoff and action_retry_limit > 0 and not output_recovery_used:
+            output_recovery_used = True
+            _cb(opts, "onStage", "agent:retry")
+            _cb(opts, "onNarration", f"{reason} Retrying once with a smaller action.")
             return None
         message = (f"I stopped because the model repeatedly failed to produce a usable tool action. {reason} "
                    "No unvalidated call was executed. Try a tool-capable coding model or simplify the request.")
@@ -3393,7 +3423,8 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             thinking_chunks: list[str] = []
             round_meta: dict[str, Any] = {}
             try:
-                await asyncio.wait_for(stream_chat_with_retry({**opts, "toolSchemas": schemas, "protocolState": protocol_state,
+                await asyncio.wait_for(stream_chat_with_retry({**opts, "think": False if compact_action else opts.get("think"),
+                    "toolSchemas": schemas, "protocolState": protocol_state,
                     "roundMeta": round_meta, "actionRetryLimit": action_retry_limit, "actionRound": True}, bounded, chunks.append, thinking_chunks.append), timeout=action_timeout)
             except asyncio.TimeoutError:
                 message = (f"I stopped waiting after {action_timeout:g} seconds for the model to produce an action. "
@@ -3405,7 +3436,37 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 return message
             raw = "".join(chunks)
 
-            if raw.startswith(("[INVALID NATIVE TOOL CALL]", "[INVALID STRUCTURED ACTION]")):
+            invalid_action = raw.startswith(("[INVALID NATIVE TOOL CALL]", "[INVALID STRUCTURED ACTION]"))
+            structured_final = bool(round_meta.get("structuredFinal"))
+            output_limited = round_meta.get("finishReason") == "length"
+            tool_calls = [] if invalid_action or structured_final else extract_tool_calls(raw, complete_only=output_limited)
+            tool_call = tool_calls[0] if len(tool_calls) == 1 else None
+            looks_like_tool_attempt = not structured_final and not tool_calls and looks_like_tool_call(raw)
+            # Never execute a partial call or feed a large, incomplete payload back to the model.
+            truncated = any([
+                (tc.get("args") or {}).pop("_truncated", None) and tc["tool"] in (MUTATING_TOOLS | EXECUTION_TOOLS)
+                for tc in tool_calls
+            ])
+            incomplete_output = not structured_final and not tool_calls and (
+                invalid_action or looks_like_tool_attempt or not raw.strip() or raw.lstrip().startswith("{")
+            )
+            if truncated or (output_limited and incomplete_output):
+                reason = ("The model reached its output limit before completing an action." if output_limited
+                          else "The tool call was cut off.")
+                stopped = await action_failed(reason, cutoff=True)
+                if stopped:
+                    return stopped
+                compact_action = True
+                malformed_tool_calls += 1
+                history.append({"role": "assistant", "content": "[Incomplete action omitted]"})
+                history.append({"role": "user", "content": (
+                    "[TRUNCATED CALL] The incomplete action did not run. Send one much smaller tool call in the required format. "
+                    "For a large file, write only the first short section, then append small sections with edit_lines. "
+                    "For an existing file, read it with line numbers and edit a small range. Keep all arguments and closing braces."
+                )})
+                continue
+
+            if invalid_action:
                 malformed_tool_calls += 1
                 stopped = await action_failed("The model returned invalid arguments or response format.")
                 if stopped:
@@ -3419,45 +3480,13 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                     fallback_after_invalid_action(protocol_state, opts, "The model returned an invalid tool action")
                 history.append({"role": "assistant", "content": raw})
                 history.append({"role": "user", "content": "[INVALID TOOL ARGUMENTS] The call did not run. " + detail
-                    + ' For a static page use browser {"operation":"open","path":"index.html"}; '
-                      'for page contents use {"operation":"inspect"}; for a click use {"operation":"click","selector":"<selector from inspect>"}. '
-                      'For a background command use {"command":"...","background":true}. Use only arguments for the chosen operation.'})
+                    + " Retry with one complete action using the current format and the arguments for that tool."})
                 continue
 
-            structured_final = bool(round_meta.get("structuredFinal"))
-            tool_calls = [] if structured_final else extract_tool_calls(raw)
-            tool_call = tool_calls[0] if len(tool_calls) == 1 else None
-
-            # Truncated-generation guard: a salvaged MUTATING call means the
-            # model ran out of tokens mid-JSON (unclosed content string).
-            # Executing it would silently write a HALF file — the exact bug
-            # behind "the file only has 32 lines / ends at 'cyan'". Refuse it
-            # with instructions; the model retries in smaller pieces.
-            truncated_calls = [
-                tc for tc in tool_calls
-                if (tc.get("args") or {}).pop("_truncated", None) and tc["tool"] in (MUTATING_TOOLS | EXECUTION_TOOLS)
-            ]
-            if truncated_calls:
-                stopped = await action_failed("The tool call was cut off.")
-                if stopped:
-                    return stopped
-                t_paths = ", ".join(str(tc["args"].get("path") or "unknown") for tc in truncated_calls)
-                log_info(f"[agent] Refusing truncated tool call(s): {[tc['tool'] for tc in truncated_calls]} → {t_paths}")
-                malformed_tool_calls += 1
-                history.append({"role": "assistant", "content": raw})
-                history.append({"role": "user", "content": (
-                    "[TRUNCATED CALL] Your last tool call was cut off mid-JSON (you likely ran out of output tokens), "
-                    f"so it was NOT executed ({t_paths}). Do NOT retry the same full call. "
-                    "Instead: write files in SMALLER pieces — create the file with just the first part via write_file, then "
-                    "append the rest with edit_lines (read_file with \"numbers\": true, then "
-                    '{"tool": "edit_lines", "args": {"path": "<file>", "start": <last line + 1>, "end": <last line>, "content": "<next part>"}} — '
-                    "that inserts new lines without copying the file back). Keep every single call "
-                    "well under the output limit. If even one part is too big, split it again."
-                )})
-                _cb(opts, "onStage", "agent:working")
-                continue
             if tool_calls:
                 action_failures = 0
+                output_recovery_used = False
+                compact_action = False
                 tool_argument_retries = 0
             # Per-round mutation bookkeeping (drives the false-success guard):
             # paths a mutation was ATTEMPTED on vs paths where it actually
@@ -3528,17 +3557,6 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                         _cb(opts, "onStage", "agent:working")
                         continue
 
-            looks_like_tool_attempt = not structured_final and not tool_calls and bool(
-                re.search(r'\{\s*"tool"\s*:\s*"[a-z_]+"|\{\s*"?args"?\s*:', raw, re.I)
-                # OpenAI-style dialect — also a tool attempt
-                or re.search(r'\{\s*"name"\s*:\s*"[a-z_]+"|\{\s*"?arguments"?\s*:', raw, re.I)
-                or re.search(r'"(args|arguments)"\s*:\s*\{\s*"(?:path|command|query|content|from|to|pattern)"', raw, re.I)
-                # Bracket / paren call syntax — the model TRIED to act, and if
-                # it slips past the salvagers the user must get a retry rather
-                # than watching it TALK about reading or testing the file.
-                or re.search(r'\[\s*["\']?[a-z_][a-z0-9_]*["\']?\s*[,\{\]]', raw)
-                or re.search(r'\b[a-z_][a-z0-9_]*\s*\(\s*["\']?(?:path|command|query|code|url|pattern|old_string)["\']?\s*[=:]', raw, re.I)
-            )
             code_block_rescue = looks_like_tool_attempt and malformed_format_retries >= 2 and "```" in raw
             if code_block_rescue:
                 log_info("[agent] Tool-call retries exhausted but response contains code blocks — treating as final answer (auto-apply will process them)")

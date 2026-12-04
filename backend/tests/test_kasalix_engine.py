@@ -154,6 +154,61 @@ async def test_koding_reads_a_file_and_continues_through_kasalix(engine, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("format_failures", [0, 2])
+async def test_cutoff_gets_compact_retry_without_running_partial_action(engine, monkeypatch, tmp_path, format_failures):
+    model = {"id": "model.gguf"}
+    ready = {"apiVersion": 1, "instanceId": "engine-a", "phase": "ready", "model": model,
+             "context": 4096, "activeContext": 4096}
+    sequence = []
+    tool_results = []
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    destination = workspace / "sample.txt"
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json=ready)
+        if request.url.path == "/api/models":
+            return httpx.Response(200, json={"models": [model]})
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        structured = "response_format" in body
+        sequence.append((structured, body["chat_template_kwargs"]["enable_thinking"]))
+        attempt = len(sequence)
+        reason = "stop"
+        if attempt <= format_failures:
+            reply = "invalid structured action"
+        elif attempt == format_failures + 1:
+            prefix = '{"action":"tool",' if structured else '{'
+            reply = prefix + '"tool":"write_file","args":{"path":"sample.txt","content":"PARTIAL PAYLOAD'
+            reason = "length"
+        elif attempt == format_failures + 2:
+            assert not destination.exists()
+            assert not body["chat_template_kwargs"]["enable_thinking"]
+            history = json.dumps(body["messages"])
+            assert "[TRUNCATED CALL]" in history and "PARTIAL PAYLOAD" not in history
+            action = {"tool": "write_file", "args": {"path": "sample.txt", "content": "small\n"}}
+            if structured:
+                action["action"] = "tool"
+            reply = json.dumps(action)
+        else:
+            assert destination.read_text(encoding="utf-8") == "small\n"
+            reply = json.dumps({"action": "final", "message": "I wrote the short file."}) if structured else "I wrote the short file."
+        event = json.dumps({"choices": [{"delta": {"content": reply}, "finish_reason": reason}]})
+        return httpx.Response(200, content=f"data: {event}\n\ndata: [DONE]\n\n")
+
+    mock_engine(monkeypatch, handle)
+    answer = await agent.run_agent_loop({"model": model["id"], "workspacePath": str(workspace), "autoApply": True,
+        "think": True, "messages": [{"role": "user", "content": "Create a small sample.txt file."}],
+        "callbacks": {"onToolResult": tool_results.append}})
+    assert sequence == [(True, True)] * format_failures + [
+        (not format_failures, True), (not format_failures, False), (not format_failures, True),
+    ]
+    assert len(tool_results) == 1 and tool_results[0]["ok"]
+    assert "I wrote the short file." in answer
+
+
+@pytest.mark.asyncio
 async def test_stop_matches_request_before_first_token(engine, monkeypatch):
     entered = asyncio.Event()
     signal = asyncio.Event()

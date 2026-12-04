@@ -163,7 +163,7 @@ def convert_messages_for_ollama(messages: list[Message | ToolLoopMessage]) -> li
 class StreamOptions:
     __slots__ = (
         "signal", "temperature", "top_p", "max_tokens", "think",
-        "on_thinking", "base_url", "api_key", "on_metrics", "output_format",
+        "on_thinking", "base_url", "api_key", "on_metrics", "output_format", "on_finish_reason",
     )
 
     def __init__(
@@ -178,6 +178,7 @@ class StreamOptions:
         api_key: str | None = None,
         on_metrics: Callable[[dict[str, int]], None] | None = None,
         output_format: dict[str, Any] | str | None = None,
+        on_finish_reason: Callable[[str], None] | None = None,
     ) -> None:
         self.signal = signal
         self.temperature = temperature
@@ -189,6 +190,7 @@ class StreamOptions:
         self.api_key = api_key
         self.on_metrics = on_metrics
         self.output_format = output_format
+        self.on_finish_reason = on_finish_reason
 
 
 def _build_options(opts: StreamOptions, body: dict[str, Any]) -> None:
@@ -210,8 +212,11 @@ async def _kasalix_chat(model, messages, on_chunk, opts):
     try:
         raw_context = os.environ.get("KASALIX_ENGINE_CONTEXT", "4096")
         context = int(raw_context) if re.fullmatch(r"[0-9]{1,6}", raw_context) else 4096
-        return await kasalix_client.generate(model, convert_messages_for_ollama(messages), on_chunk, opts,
-                                             min(131072, max(512, context)))
+        result = await kasalix_client.generate(model, convert_messages_for_ollama(messages), on_chunk, opts,
+                                               min(131072, max(512, context)))
+        if opts.on_finish_reason and (reason := result.get("finishReason")):
+            opts.on_finish_reason(reason)
+        return result
     except kasalix_client.EngineError as error:
         raise OllamaError(str(error)) from error
 
@@ -409,6 +414,8 @@ async def _stream_response(
                                 if tc and tc.get("function", {}).get("name"):
                                     tool_calls.append(tc)
                         if data.get("done"):
+                            if opts.on_finish_reason and isinstance(data.get("done_reason"), str):
+                                opts.on_finish_reason(data["done_reason"])
                             eval_count = int(data.get("eval_count") or 0)
                             eval_duration_ns = int(data.get("eval_duration") or 0)
                             if opts.on_metrics and eval_count > 0:
@@ -461,7 +468,7 @@ async def stream_chat(
     opts = options or StreamOptions()
     if uses_kasalix_engine():
         result = await _kasalix_chat(model, messages, on_chunk, opts)
-        if result["finishReason"] == "length" and opts.output_format is None:
+        if result["finishReason"] == "length" and opts.output_format is None and opts.on_finish_reason is None:
             on_chunk("\n\n_The engine reached its output limit._")
         return
     body: dict[str, Any] = {
