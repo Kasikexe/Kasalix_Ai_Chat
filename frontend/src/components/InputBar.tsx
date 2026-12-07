@@ -1,8 +1,7 @@
-import { useRef, useState, KeyboardEvent, useEffect, DragEvent } from 'react';
-import { Send, Square, Paperclip, X, Mic, Zap, Lock, HelpCircle, SlidersHorizontal } from 'lucide-react';
+import { useRef, useState, KeyboardEvent, useEffect, DragEvent, type ReactNode } from 'react';
+import { Send, Square, Paperclip, X, Mic, Zap, Lock, HelpCircle } from 'lucide-react';
 import { useToast } from '../hooks/useToast';
-import { loadKodingActionSettings, OPEN_KODING_ADVANCED, saveKodingActionSettings } from '../utils/kodingActionSettings';
-import type { KodingActionSettings } from '../utils/kodingActionSettings';
+import type { KodingPlanMode, KodingToolPermission, PromptCache } from '../types';
 
 interface Props {
   onSend: (content: string, imageDataUrl?: string) => void;
@@ -11,10 +10,13 @@ interface Props {
   disabled?: boolean;
   planningEnabled?: boolean;
   onPlanningToggle?: () => void;
-  planMode?: 'off' | 'on' | 'auto';
-  onPlanModeChange?: (mode: 'off' | 'on' | 'auto') => void;
-  toolPermission?: 'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit';
-  onToolPermissionChange?: (mode: 'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit') => void;
+  planMode?: KodingPlanMode;
+  onPlanModeChange?: (mode: KodingPlanMode) => void;
+  toolPermission?: KodingToolPermission;
+  onToolPermissionChange?: (mode: KodingToolPermission) => void;
+  toolbarEnd?: ReactNode;
+  promptCache?: PromptCache;
+  usagePending?: boolean;
   /** Key identifying which conversation this draft belongs to (survives remounts). */
   draftKey?: string;
 }
@@ -24,7 +26,9 @@ interface Props {
 // re-attach, etc.) instead of silently wiping it.
 const draftCache = new Map<string, { value: string; image: string | null }>();
 
-export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnabled, onPlanningToggle, planMode, onPlanModeChange, toolPermission, onToolPermissionChange, draftKey }: Props) {
+const cachePercent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
+
+export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnabled, onPlanningToggle, planMode, onPlanModeChange, toolPermission, onToolPermissionChange, toolbarEnd, promptCache, usagePending, draftKey }: Props) {
   const [value, setValue] = useState(() => (draftKey ? draftCache.get(draftKey)?.value ?? '' : ''));
   const [image, setImage] = useState<string | null>(() => (draftKey ? draftCache.get(draftKey)?.image ?? null : null));
 
@@ -213,26 +217,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
     setIsRecording(true);
   };
 
-  const hasToolbar = onPlanModeChange !== undefined || onToolPermissionChange !== undefined;
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [actionSettings, setActionSettings] = useState(loadKodingActionSettings);
-  const advancedButton = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!hasToolbar) return;
-    const open = () => {
-      setAdvancedOpen(true);
-      advancedButton.current?.focus();
-    };
-    window.addEventListener(OPEN_KODING_ADVANCED, open);
-    return () => window.removeEventListener(OPEN_KODING_ADVANCED, open);
-  }, [hasToolbar]);
-
-  const changeActionSetting = (key: keyof KodingActionSettings, value: string) => {
-    const settings = { ...actionSettings, [key]: value === '' ? undefined : Number(value) };
-    saveKodingActionSettings(settings);
-    setActionSettings(settings);
-  };
+  const hasToolbar = onPlanModeChange !== undefined || onToolPermissionChange !== undefined || Boolean(toolbarEnd);
 
   return (
     <div
@@ -264,7 +249,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
           </div>
         )}
 
-        {/* Toolbar row — plan mode + tool permission (agent mode only) */}
+        {/* Composer toolbar */}
         {hasToolbar && (
           <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
             {/* Plan mode selector */}
@@ -274,6 +259,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
                   <button
                     key={m}
                     onClick={() => onPlanModeChange(m)}
+                    aria-pressed={planMode === m}
                     disabled={disabled || isStreaming}
                     className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
                       planMode === m
@@ -288,7 +274,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
                       : 'Plan: always (extra LLM call)'
                     }
                   >
-                    {m === 'off' ? 'Plan Off' : m === 'auto' ? 'Auto' : 'Plan On'}
+                    {m === 'off' ? 'Plan Off' : m === 'auto' ? 'Plan Auto' : 'Plan On'}
                   </button>
                 ))}
               </div>
@@ -306,6 +292,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
                   <button
                     key={m}
                     onClick={() => onToolPermissionChange(m)}
+                    aria-pressed={toolPermission === m}
                     disabled={disabled || isStreaming}
                     className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
                       toolPermission === m
@@ -325,53 +312,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
                 ))}
               </div>
             )}
-            <button
-              ref={advancedButton}
-              type="button"
-              aria-expanded={advancedOpen}
-              aria-controls="koding-advanced-settings"
-              onClick={() => setAdvancedOpen(!advancedOpen)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-700/50 bg-gray-800 px-2 py-1 text-[11px] font-medium text-gray-300 hover:bg-gray-700"
-            >
-              <SlidersHorizontal size={12} /> Advanced
-            </button>
-          </div>
-        )}
-
-        {hasToolbar && advancedOpen && (
-          <div id="koding-advanced-settings" className="mb-2 rounded-lg border border-gray-700 bg-gray-800 p-3">
-            <div className="grid grid-cols-2 gap-3">
-              <label className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-gray-200">
-                Model idle timeout
-                <select
-                  value={actionSettings.modelIdleTimeoutSeconds ?? ''}
-                  onChange={(e) => changeActionSetting('modelIdleTimeoutSeconds', e.target.value)}
-                  className="min-w-0 rounded border border-gray-600 bg-gray-900 p-1.5 text-xs text-gray-200"
-                >
-                  <option value="">Workspace default</option>
-                  <option value="0">Off</option>
-                  <option value="60">1 minute</option>
-                  <option value="180">3 minutes</option>
-                  <option value="300">5 minutes</option>
-                  <option value="600">10 minutes</option>
-                  <option value="900">15 minutes</option>
-                  <option value="1800">30 minutes</option>
-                </select>
-              </label>
-              <label className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-gray-200">
-                Action retries
-                <select
-                  value={actionSettings.actionRetryLimit ?? ''}
-                  onChange={(e) => changeActionSetting('actionRetryLimit', e.target.value)}
-                  className="min-w-0 rounded border border-gray-600 bg-gray-900 p-1.5 text-xs text-gray-200"
-                >
-                  <option value="">Workspace default</option>
-                  {[0, 1, 2, 3, 4].map((retries) => <option key={retries} value={retries}>{retries}</option>)}
-                </select>
-              </label>
-            </div>
-            <p className="mt-2 text-[11px] text-gray-400">The timer resets as the model streams. Changes apply to the next run.</p>
-            <p className="mt-1 text-[11px] text-gray-400">Defaults are 3 minutes and 2 retries unless the workspace sets its own.</p>
+            {toolbarEnd}
           </div>
         )}
 
@@ -445,8 +386,14 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
           )}
         </div>
 
-        <p className="mt-1.5 text-center text-[11px] text-gray-500 select-none">
-          You are talking to AI — AI can make mistakes.
+        <p className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-gray-500 select-none">
+          <span>You are talking to AI — AI can make mistakes.</span>
+          {(promptCache || usagePending) && (
+            <span className="border-l border-gray-700 pl-2 tabular-nums text-gray-400"
+              title={promptCache && `${promptCache.cachedTokens.toLocaleString()} cached tokens · ${promptCache.uncachedTokens.toLocaleString()} uncached tokens`}>
+              Average cache hit rate {promptCache ? cachePercent.format(promptCache.hitRate) : 'pending'}
+            </span>
+          )}
         </p>
       </div>
     </div>

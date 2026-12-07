@@ -38,18 +38,24 @@ but chat/conversations require a real session.
 ### Chat (SSE)
 | Method | Path | Body | Streams |
 |---|---|---|---|
-| POST | `/api/chat` | `{model, messages[], conversationId?, mode:'chat'\|'agent', workspacePath?, thinkingMode:'auto'\|'off', temperature?, top_p?, max_tokens?, userName, planningEnabled?, autoApply?, planMode?, toolPermission?}` | SSE events below |
+| POST | `/api/chat` | `{model, messages[], conversationId?, mode:'chat'\|'agent', workspacePath?, reasoning?, temperature?, top_p?, max_tokens?, userName, planningEnabled?, autoApply?, planMode?, toolPermission?}` | SSE events below |
 | POST | `/api/chat/stop` | `{conversationId}` | `{ok:true}` |
 | POST | `/api/chat/answer` | `{key, answer}` | resolves an `agent_question` |
 | POST | `/api/chat/approve` | `{key, approve}` | resolves an `agent_approval_request` |
 | POST | `/api/chat/title` | `{conversationId, title?}` | `{title}` |
 | GET | `/api/chat/background-processes` | — | `{processes:[...]}` |
 
+`reasoning` accepts `{model, effort}` for a level advertised by the model or
+`{model, enabled}` for an on/off control. It applies to the matching model on
+that request. The app defaults to thinking off whenever the model supports it.
+
 **SSE wire format:** each event is `data: {json}\n\n`. Event types (all JSON `type` fields):
 
 - `conversationId` `{conversationId}`
 - `chunk` `{content}` — streamed assistant text
 - `thinking` `{content}` — reasoning tokens (thinking models)
+- `engine_usage` `{conversationId, usage: {contextUsage, promptCache?}}` — context and prompt-cache counts from the completed Engine reply, also saved with the assistant message
+- `engine_usage_progress` `{conversationId, usage}` — measurements from the active model call or a completed Koding round, shown immediately and kept separate from the saved final metrics
 - `stage` `{stage}` — e.g. `chat:thinking`, `tool:executing`, `image:generating`, `agent:planning`, `agent:working`, `agent:reviewing`, `vision:analyzing`, `code:writing`, `summary:writing`
 - `agent_tool` `{tool, args}`
 - `file_written` `{path, changeType, originalContent?}`
@@ -137,13 +143,13 @@ Containment: target must resolve inside `workspacePath` and not inside protected
 
 ## Model routing (settings keys)
 
-`modelAssignments`: `chat`, `agent`, `vision`, `planning`, `summary`, `thinking`
-(+ `image` if image models are configured). `cloudModelAssignments` for cloud providers.
+`modelAssignments`: `chat`, `code`, `vision`, `extraction`, and `search`.
+`cloudModelAssignments` serves cloud providers.
 `get_resolved_model(category)` → `{model, source:'local'|'cloud'}`.
 
 ## Chat pipeline behavior (parity-critical)
 
-1. Resolve model by category (`chat` or `agent`), detect thinking support (capability cache).
+1. Resolve the model assignment and apply the request's reasoning choice.
 2. Intent detection: image request → `draw_image` path (SVG artist + guaranteed fallback);
    tool request → heuristic `execute_tool`; else plain stream.
 3. Tool loop (`web_search`, `draw_image`): max 4 rounds, model decides.

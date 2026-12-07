@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo, useRef, memo, type ReactNode } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef, memo, type ReactNode } from 'react';
 import { useToast } from '../hooks/useToast';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -499,26 +499,38 @@ function TimelineRow({ event, isStreaming, isLast }: { event: TimelineEvent; isS
  const [expanded, setExpanded] = useState(false);
  const hasResult = event.type === 'tool' && typeof event.result === 'string' && event.result.trim().length > 0;  // edit tools carry a ±diff — render it colored
   const resultIsDiff = hasResult && event.type === 'tool' && (event.tool === 'edit_file' || event.tool === 'edit_lines' || event.tool === 'edit_section' || event.tool === 'multi_edit' || event.tool === 'write_file') && /^[+-] /m.test(event.result!);
- const [open, setOpen] = useState(false);
+ const [open, setOpen] = useState<boolean | null>(null);
+ const thinking = event.type === 'thinking' ? event.content : undefined;
+ const isLive = !!(isStreaming && isLast && event.type === 'thinking' && event.live);
+ const showThinking = open ?? isLive;
+ const thinkingPanel = useRef<HTMLDivElement>(null);
+ const followThinking = useRef(true);
+ useEffect(() => {
+   const panel = thinkingPanel.current;
+   if (panel && isLive && showThinking && followThinking.current) panel.scrollTop = panel.scrollHeight;
+ }, [thinking, isLive, showThinking]);
 
  if (event.type === 'thinking') {
    // Collapsible thinking section — live while streaming (pulsing, expanded
    // preview), collapsed after the event finalizes.
-   const isLive = isStreaming && isLast && (event as any).live === true;
    return (
      <div className="rounded-md border border-gray-800/60 bg-gray-950/40 overflow-hidden">
        <button
-         onClick={() => setOpen(!open)}
+         onClick={() => setOpen(!showThinking)}
+         aria-expanded={showThinking}
          className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-gray-900/40 transition-colors"
        >
          {isLive && <span className="w-1.5 h-1.5 bg-[#7b9fc6] rounded-full animate-pulse flex-shrink-0"/>}
          <Brain size={10} className="text-[#7b9fc6] flex-shrink-0"/>
          <span className="text-[10px] font-medium text-gray-500 uppercase tracking-wider">Thinking</span>
          {isLive && <span className="text-[10px] text-gray-600">streaming…</span>}
-         <ChevronDown size={10} className={`ml-auto text-gray-600 transition-transform duration-200 ${open || isLive ? 'rotate-180' : ''}`}/>
+         <ChevronDown size={10} className={`ml-auto text-gray-600 transition-transform duration-200 ${showThinking ? 'rotate-180' : ''}`}/>
        </button>
-       {(open || isLive) && (
-         <div className="px-2.5 pb-2 text-[11px] text-gray-500 leading-relaxed whitespace-pre-wrap border-t border-gray-800/40 pt-1.5 font-mono max-h-40 overflow-y-auto">
+       {showThinking && (
+         <div ref={thinkingPanel} onScroll={event => {
+           const panel = event.currentTarget;
+           followThinking.current = panel.scrollHeight - panel.clientHeight - panel.scrollTop < 16;
+         }} className="px-2.5 pb-2 text-[11px] text-gray-400 leading-relaxed whitespace-pre-wrap border-t border-gray-800/40 pt-1.5 font-mono max-h-40 overflow-y-auto">
            {event.content}
          </div>
        )}
@@ -601,13 +613,25 @@ function TimelineRow({ event, isStreaming, isLast }: { event: TimelineEvent; isS
  );
 }
 
+function formatGenerationDuration(durationMs: number): string {
+ if (durationMs < 1000) return `${durationMs}ms`;
+ if (durationMs < 60_000) return `${Math.min(durationMs / 1000, 59.9).toFixed(1)}s`;
+
+ const totalSeconds = Math.floor(durationMs / 1000);
+ const hours = Math.floor(totalSeconds / 3600);
+ const minutes = Math.floor(totalSeconds / 60) % 60;
+ const seconds = totalSeconds % 60;
+ return `${hours ? `${hours}h ` : ''}${minutes}min ${seconds}s`;
+}
+
 /** Keep the agent's activity together while leaving its answer easy to find. */
 function ActivityTimeline({ events, isStreaming, stage, liveDuration }: { events: TimelineEvent[]; isStreaming?: boolean; stage?: string; liveDuration?: number }) {
- const [open, setOpen] = useState(false);
+ const [expanded, setExpanded] = useState<boolean | null>(null);
  const toolCount = events.filter((event) => event.type === 'tool').length;
  // A protocol explanation can follow a notice immediately; keep the notice
  // visible while collapsed until the next thinking or tool event starts.
  const currentEvent = [...events].reverse().find((event) => event.type !== 'narration');
+ const open = expanded ?? !!(isStreaming && currentEvent?.type === 'thinking' && currentEvent.live);
  const activeTool = [...events].reverse().find((event) => event.type === 'tool' && event.status === 'running');
  const waiting = stage === 'agent:waiting';
  const label = !isStreaming ? 'Activity history'
@@ -620,7 +644,7 @@ function ActivityTimeline({ events, isStreaming, stage, liveDuration }: { events
    <div className="mb-3 rounded-lg border border-gray-800/80 bg-gray-950/30">
      <button
        type="button"
-       onClick={() => setOpen((value) => !value)}
+       onClick={() => setExpanded(!open)}
        aria-expanded={open}
        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-gray-300 transition-colors hover:bg-gray-800/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
      >
@@ -630,7 +654,7 @@ function ActivityTimeline({ events, isStreaming, stage, liveDuration }: { events
          <span className="min-w-0 truncate text-gray-400" title={activeTool.args}>{activeTool.args}</span>
        )}
        {!isStreaming && toolCount > 0 && <span className="text-gray-400">{toolCount} tool call{toolCount === 1 ? '' : 's'}</span>}
-       {isStreaming && liveDuration !== undefined && <span className="flex-shrink-0 tabular-nums text-gray-500">{liveDuration < 1000 ? `${liveDuration}ms` : `${(liveDuration / 1000).toFixed(1)}s`}</span>}
+       {isStreaming && liveDuration !== undefined && <span className="flex-shrink-0 whitespace-nowrap tabular-nums text-gray-500">{formatGenerationDuration(liveDuration)}</span>}
        <ChevronDown size={14} className={`ml-auto flex-shrink-0 text-gray-400 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
      </button>
      {!open && isStreaming && currentEvent?.type === 'notice' && (
@@ -652,6 +676,9 @@ export const Message = memo(function Message({ message, isStreaming, stage, live
  const [showRaw, setShowRaw] = useState(false);
  const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
  const isUser = message.role === 'user';
+ const timeline: TimelineEvent[] = message.thinking && !message.timeline?.some(event => event.type === 'thinking')
+   ? [...(message.timeline ?? []), { type: 'thinking', content: message.thinking, live: message.thinkingActive }]
+   : message.timeline ?? [];
  const stageInfo = getStageInfo(stage);
  const StageIcon = stageInfo.Icon;
  const stageLabel = stageInfo.label;
@@ -897,13 +924,13 @@ export const Message = memo(function Message({ message, isStreaming, stage, live
  )}
  </div>
 
- {isStreaming && stageLabel && !generatingImage && !(message.timeline && message.timeline.length > 0) && (
+ {isStreaming && stageLabel && !generatingImage && !timeline.length && (
  <div className="mb-2 inline-flex items-center gap-2 text-xs text-gray-400">
  {StageIcon ? <StageIcon size={12} className="text-gray-500" /> : <span className="w-1.5 h-1.5 bg-blue-400 rounded-full animate-pulse"/>}
  <span>{stageLabel}</span>
  {liveDuration !== undefined && (
- <span className="tabular-nums text-gray-500 inline-flex items-center gap-1">
- <Timer size={11} /> {liveDuration < 1000 ? `${liveDuration}ms` : `${(liveDuration / 1000).toFixed(1)}s`}
+ <span className="whitespace-nowrap tabular-nums text-gray-500 inline-flex items-center gap-1">
+ <Timer size={11} /> {formatGenerationDuration(liveDuration)}
  </span>
  )}
  </div>
@@ -919,8 +946,8 @@ export const Message = memo(function Message({ message, isStreaming, stage, live
  )}
 
  {/* Interleaved Koding activity, collapsed into one section. */}
- {!isUser && message.timeline && message.timeline.length > 0 && (
- <ActivityTimeline events={message.timeline} isStreaming={isStreaming} stage={stage} liveDuration={liveDuration} />
+ {!isUser && timeline.length > 0 && (
+ <ActivityTimeline events={timeline} isStreaming={isStreaming} stage={stage} liveDuration={liveDuration} />
  )}
 
  {/* Images attached to this message — the pictures themselves, not a badge.
@@ -1016,8 +1043,8 @@ export const Message = memo(function Message({ message, isStreaming, stage, live
  {!editing && (
  <div className="flex items-center gap-1 mt-2">
  {!isUser && message.durationMs && !isStreaming && (
- <span className="text-xs text-gray-500 mr-1 inline-flex items-center gap-1"title="Response time">
- <Timer size={12} /> {message.durationMs < 1000 ? `${message.durationMs}ms` : `${(message.durationMs / 1000).toFixed(1)}s`}
+ <span className="whitespace-nowrap text-xs text-gray-500 mr-1 inline-flex items-center gap-1" title="Response time">
+ <Timer size={12} /> {formatGenerationDuration(message.durationMs)}
  </span>
  )}
  {!isUser && message.tokensPerSecond && !isStreaming && (

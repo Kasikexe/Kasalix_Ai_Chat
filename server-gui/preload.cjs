@@ -2,12 +2,14 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('serverAPI', {
   // ─── Server Control ────────────────────────
-  startServer: (httpMode, context, maxOutputTokens) => ipcRenderer.invoke('server-start', httpMode, context, maxOutputTokens),
+  startServer: (httpMode, context) => ipcRenderer.invoke('server-start', httpMode, context),
   stopServer: () => ipcRenderer.invoke('server-stop'),
   getServerStatus: () => ipcRenderer.invoke('server-status'),
   isPortOpen: (port) => ipcRenderer.invoke('server-is-port-open', port),
   selectEngine: (engine) => ipcRenderer.invoke('engine-select', engine),
   getEngineStatus: () => ipcRenderer.invoke('engine-status'),
+  getEngineModelSettings: () => ipcRenderer.invoke('engine-model-settings'),
+  saveEngineModelSettings: (model, settings) => ipcRenderer.invoke('engine-save-model-settings', model, settings),
   getEngineRelease: () => ipcRenderer.invoke('engine-release'),
   downloadEngine: () => ipcRenderer.invoke('engine-download'),
   installEngine: () => ipcRenderer.invoke('engine-install'),

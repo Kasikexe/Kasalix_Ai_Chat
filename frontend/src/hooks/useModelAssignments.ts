@@ -4,7 +4,6 @@ import type { ModelAssignments } from '../types';
 
 const DEFAULT_ASSIGNMENTS: ModelAssignments = {
   chat: 'qwen3:4b',
-  chat_thinking: 'qwen3:4b',
   code: 'qwen2.5-coder:7b',
   vision: 'qwen2.5vl:3b',
   extraction: 'qwen2.5:3b',
@@ -28,19 +27,19 @@ export function useModelAssignments() {
       const useKasalix = settings.localEngine === 'kasalix';
       setIsKasalix(useKasalix);
       if (useKasalix) {
-        setAssignments({ chat: '', chat_thinking: '', code: '', vision: '', extraction: '', search: '', ...settings.effectiveModelAssignments });
+        setAssignments({ chat: '', code: '', vision: '', extraction: '', search: '', ...settings.effectiveModelAssignments });
       } else {
         setAssignments(() => {
           const merged = { ...DEFAULT_ASSIGNMENTS };
           if (!settings.modelAssignments) return merged;
           for (const key of MODEL_ASSIGNMENT_KEYS) {
-            if (settings.modelAssignments![key]) {
+            if (key in settings.modelAssignments!) {
               merged[key] = settings.modelAssignments![key];
             }
           }
           // Legacy: older settings stored separate thinking/fast chat models —
           // migrate the old "thinking" choice to the single chat role.
-          if (!settings.modelAssignments!.chat) {
+          if (!('chat' in settings.modelAssignments!)) {
             if (settings.modelAssignments!.chat_thinking) {
               merged.chat = settings.modelAssignments!.chat_thinking;
             } else if (settings.modelAssignments!.chat_fast) {
@@ -50,7 +49,7 @@ export function useModelAssignments() {
           return merged;
         });
       }
-      setCloudAssignments(useKasalix ? {} : settings.cloudModelAssignments ?? {});
+      setCloudAssignments(useKasalix || settings.cloudMode === 'local' ? {} : settings.cloudModelAssignments ?? {});
       const authed = await api.isAuthenticated();
       setIsAuthed(authed);
     } catch (e) {
@@ -80,16 +79,9 @@ export function useModelAssignments() {
     };
   }, [refresh]);
 
-  // Get the base chat model. Thinking mode is toggled on this model itself via
-  // the backend think flag when it supports thinking.
+  // Get the local Chat assignment, which the server can route to cloud.
   const getChatModel = useCallback((): string => {
     return assignments.chat;
-  }, [assignments]);
-
-  // Get the dedicated thinking chat model — used instead of the base chat model
-  // while the thinking toggle is ON, but only when the base model can't think.
-  const getThinkingModel = useCallback((): string => {
-    return assignments.chat_thinking;
   }, [assignments]);
 
   // Update a single assignment
@@ -158,9 +150,9 @@ export function useModelAssignments() {
     loading,
     saving,
     isAuthed,
+    isKasalix,
     refresh,
     getChatModel,
-    getThinkingModel,
     getResolvedModel,
     updateAssignment,
     saveAll,

@@ -13,7 +13,7 @@ export interface PluginMode {
 
 /** A single event in the agent's execution timeline (thinking, tool call, etc.) */
 export type TimelineEvent =
-  | { type: 'thinking'; content: string }
+  | { type: 'thinking'; content: string; live?: boolean }
   | { type: 'narration'; content: string }
   | { type: 'notice'; content: string }
   | { type: 'tool'; tool: string; args: string; status?: 'running' | 'done' | 'error'; result?: string; ok?: boolean };
@@ -24,6 +24,18 @@ export interface SearchSource {
   url: string;
 }
 
+export interface PromptCache {
+  cachedTokens: number;
+  uncachedTokens: number;
+  hitRate: number;
+}
+
+export interface EngineUsage {
+  contextUsage: { usedTokens: number; limitTokens: number; promptTokens: number; generatedTokens: number };
+  promptCache?: PromptCache;
+  sessionPromptCache?: PromptCache;
+}
+
 export interface Message {
   role: Role;
   content: string;
@@ -31,6 +43,7 @@ export interface Message {
   durationMs?: number;
   /** Reasoning/thinking text from models like qwen3, deepseek-r1 (collapsible in UI) */
   thinking?: string;
+  thinkingActive?: boolean;
   /** Ordered timeline of thinking + tool events during agent execution */
   timeline?: TimelineEvent[];
   /** Real generation stats from Ollama (tokens/s) for the meta line */
@@ -51,6 +64,7 @@ export interface Message {
   activityMs?: number;
   /** Pages the web search used for this reply (source links under the answer) */
   sources?: SearchSource[];
+  engineUsage?: EngineUsage;
 }
 
 export interface Conversation {
@@ -64,8 +78,47 @@ export interface Conversation {
   pluginSelection?: { id: string; label: string; instructions: string; memory?: 'none' | 'per-item' };
   workspacePath?: string;
   ownerId: string;
+  remoteRuns?: Record<string, { status: RemoteKodingStatus; startedAt: number; finishedAt?: number; error?: string }>;
+  pendingPlan?: boolean;
+  sessionPromptCache?: PromptCache;
   createdAt: number;
   updatedAt: number;
+}
+
+export type RemoteKodingStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted';
+
+export interface LiveConversationRun {
+  conversationId: string;
+  startedAt: number;
+  elapsedMs: number;
+  receivedAt?: number;
+  userTimestamp?: number;
+  stage: string;
+  content: string;
+  thinking?: string;
+  thinkingActive?: boolean;
+  timeline?: TimelineEvent[];
+  engineUsage?: EngineUsage;
+  approval?: ToolApproval | null;
+}
+
+export interface ToolApproval {
+  key: string;
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+export type KodingPlanMode = 'off' | 'on' | 'auto';
+export type KodingToolPermission = 'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit';
+export interface ReasoningPreferences {
+  models: Record<string, string | boolean>;
+  revision: number;
+}
+
+export interface ConversationTurn {
+  messageCount: number;
+  lastTimestamp: number | null;
+  replaceFrom?: number;
 }
 
 export interface OllamaModel {
@@ -78,6 +131,8 @@ export interface OllamaModel {
   digest?: string;
   /** Provider-reported thinking support. Null means the capability is unknown. */
   supportsThinking?: boolean | null;
+  reasoningEfforts?: string[];
+  reasoningEffortLabels?: Record<string, string>;
   details?: {
     format?: string;
     family?: string;
@@ -85,6 +140,8 @@ export interface OllamaModel {
     quantization_level?: string;
   };
 }
+
+export type ReasoningSelection = { model: string } & ({ effort: string } | { enabled: boolean });
 
 export interface FileEntry {
   name: string;
@@ -119,7 +176,6 @@ export interface MemoryData {
 export interface ModelAssignments {
   [key: string]: string;
   chat: string;
-  chat_thinking: string;
   code: string;
   vision: string;
   extraction: string;

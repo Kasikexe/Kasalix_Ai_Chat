@@ -1,8 +1,11 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { useChat } from '../hooks/useChat';
+import type { ModelReasoningChoice } from '../hooks/useModelReasoning';
 import { ChatWindow } from './ChatWindow';
 import { PluginWelcome } from './PluginWelcome';
 import { InputBar } from './InputBar';
+import { ModelReasoningControl } from './ModelReasoningControl';
+import { ToolApprovalPrompt } from './ToolApprovalPrompt';
 import { FileTree } from './FileTree';
 import { FileViewer } from './FileViewer';
 import { TerminalPanel } from './TerminalPanel';
@@ -17,13 +20,13 @@ import {
   Undo2, Pencil, PenLine, Scissors, Sparkles, Terminal,
   Trash2, Play, Lightbulb, ClipboardList,
   MessageSquare, GripVertical,
-  Bot, Eye, AlertTriangle, Globe,
+  Bot, Eye, Globe,
 } from 'lucide-react';
 import { ServerDownInline } from './ServerDownInline';
 import { useServerStatus } from '../hooks/useServerStatus';
 import { api } from '../services/api';
 import { useToast } from '../hooks/useToast';
-import type { Conversation, ModifiedFile, Message } from '../types';
+import type { Conversation, LiveConversationRun, ModifiedFile, Message, OllamaModel, ToolApproval } from '../types';
 
 // Per-conversation modified files — survives remounts/conversation switches.
 const modifiedFilesCache = new Map<string, ModifiedFile[]>();
@@ -34,10 +37,14 @@ const normPath = (p: string) => p.replace(/\\/g, '/');
 interface Props {
   pluginMode?: import('../types').PluginMode | null;
   conversation: Conversation | null;
+  liveRun?: LiveConversationRun | null;
   offlineWorkspace?: string | null;
   onCreateNew: () => void;
   model: string;
-  thinkingEnabled?: boolean;
+  isKasalix: boolean;
+  codingModel: OllamaModel;
+  reasoning: ModelReasoningChoice;
+  userId: string;
   onMessageSent: () => void;
   onConversationCreated: (id: string) => void;
   /** Fired the moment a new chat's stream starts and the backend assigns its id. */
@@ -45,7 +52,7 @@ interface Props {
   onForkConversation?: (messages: Message[]) => void;
 }
 
-export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, model, thinkingEnabled = false, onMessageSent, onConversationCreated, onConversationStarted, onForkConversation, pluginMode }: Props) {
+export function AgentWorkspace({ conversation, liveRun, offlineWorkspace, onCreateNew, model, isKasalix, codingModel, reasoning, userId, onMessageSent, onConversationCreated, onConversationStarted, onForkConversation, pluginMode }: Props) {
   const convKey = conversation?.id || 'offline';
   const [workspacePath, setWorkspacePath] = useState(offlineWorkspace || conversation?.workspacePath || '');
   const [loadedPath, setLoadedPath] = useState(offlineWorkspace || conversation?.workspacePath || '');
@@ -54,6 +61,7 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
   const planningEnabled = planMode !== 'off';
   const setPlanningEnabled = (v: boolean) => setPlanMode(v ? 'auto' : 'off');
   const [toolPermission, setToolPermission] = useState<'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit'>('auto');
+  const { selection, select } = reasoning;
 
   // Auto-apply is always ON — the AI writes/deletes files directly.
   const autoApply = true;
@@ -94,7 +102,7 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
 
   // ask_user: the agent paused the run to ask a question — show a modal.
   const [pendingQuestion, setPendingQuestion] = useState<{ key: string; question: string } | null>(null);
-  const [pendingApproval, setPendingApproval] = useState<{ key: string; tool: string; args: Record<string, unknown> } | null>(null);
+  const [pendingApproval, setPendingApproval] = useState<ToolApproval | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [sendingAnswer, setSendingAnswer] = useState(false);
 
@@ -124,28 +132,15 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
   };
 
   // Phase 3: Tool approval
-  const [approving, setApproving] = useState(false);
-
-  const handleApprovalRequest = useCallback((q: { key: string; tool: string; args: Record<string, unknown> }) => {
+  const handleApprovalRequest = useCallback((q: ToolApproval) => {
     setPendingApproval(q);
   }, []);
 
-  const respondApproval = async (approved: boolean) => {
-    if (!pendingApproval || approving) return;
-    setApproving(true);
-    try {
-      await api.approveAgentTool(pendingApproval.key, approved);
-    } catch (e: any) {
-      console.error('Failed to send approval:', e);
-      toast('error', 'Could not send approval — the agent may have moved on');
-    }
-    setApproving(false);
-    setPendingApproval(null);
-  };   const { messages, isStreaming, sendMessage, regenerate, editMessage, deleteMessage, stopGeneration, currentStage, stageHistory, liveDuration, liveTps, currentPlan } = useChat(
+  const { messages, isStreaming, isSettling, error, sendMessage, regenerate, editMessage, deleteMessage, stopGeneration, currentStage, stageHistory, liveDuration, liveTps, currentPlan, engineUsage } = useChat(
     model,
+    userId,
     conversation?.messages || [],
     conversation?.id,
-    thinkingEnabled,
     'agent',
     workspacePath,
     undefined,
@@ -160,8 +155,13 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
     undefined,
     planMode,
     toolPermission,
-    pluginMode?.id
+    pluginMode?.id,
+    selection,
+    isKasalix,
+    { revision: conversation?.updatedAt, liveRun },
   );
+  const approval = liveRun?.approval ?? (isStreaming && !liveRun ? pendingApproval : null);
+  useEffect(() => { if (!isStreaming) setPendingApproval(null); }, [isStreaming]);
 
   // ─── Layout State ──────────────────────────────────────────
   const [showSetup, setShowSetup] = useState(!offlineWorkspace && !conversation?.workspacePath);
@@ -1012,16 +1012,21 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
           )}
 
           {/* Input */}
+          {error && <p role="status" className="px-4 py-2 text-xs text-amber-300">{error}</p>}
           <InputBar
             onSend={handleSend}
             onStop={stopGeneration}
             isStreaming={isStreaming}
+            disabled={isSettling}
             planningEnabled={planningEnabled}
             onPlanningToggle={() => setPlanningEnabled(!planningEnabled)}
             planMode={planMode}
             onPlanModeChange={setPlanMode}
             toolPermission={toolPermission}
             onToolPermissionChange={setToolPermission}
+            toolbarEnd={<ModelReasoningControl key={codingModel.name} model={codingModel} selection={selection} contextUsage={engineUsage?.contextUsage} usagePending={isKasalix && isStreaming} onChange={select} koding />}
+            promptCache={isStreaming || isSettling ? engineUsage?.sessionPromptCache ?? conversation?.sessionPromptCache : conversation?.sessionPromptCache}
+            usagePending={isKasalix && isStreaming}
             draftKey={convKey}
           />
         </div>
@@ -1160,41 +1165,7 @@ export function AgentWorkspace({ conversation, offlineWorkspace, onCreateNew, mo
         </div>
       )}
 
-      {/* Tool approval modal */}
-      {pendingApproval && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70"
-          onClick={(e) => { if (e.target === e.currentTarget) respondApproval(false); }}
-        >
-          <div className="w-full max-w-md bg-gray-900 border border-[#5a4a30] rounded-lg animate-fade-in">
-            <div className="flex items-center justify-between p-4 border-b border-gray-800">
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-amber-600/20 rounded-xl"><AlertTriangle size={20} className="text-[#b8966a]"/></div>
-                <div><h3 className="text-base font-semibold text-white">Tool Approval</h3><p className="text-xs text-gray-500 mt-0.5">The agent wants to execute a tool</p></div>
-              </div>
-            </div>
-            <div className="p-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-mono px-2 py-1 rounded bg-amber-900/30 text-[#d4b68a] border border-[#5a4a30]">{pendingApproval.tool}</span>
-              </div>
-              <pre className="text-xs text-gray-400 font-mono bg-gray-800/50 rounded-xl p-3 max-h-40 overflow-y-auto whitespace-pre-wrap break-words">
-                {JSON.stringify(pendingApproval.args, null, 2)}
-              </pre>
-              <p className="text-xs text-gray-500">Allow this tool to execute?</p>
-            </div>
-            <div className="flex items-center justify-end gap-2 p-4 border-t border-gray-800 bg-gray-950/50">
-              <button onClick={() => respondApproval(false)} disabled={approving}
-                className="px-4 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 text-sm font-medium rounded-xl transition-colors border border-gray-700 disabled:opacity-50"
-              >Deny</button>
-              <button onClick={() => respondApproval(true)} disabled={approving}
-                className="flex items-center gap-2 px-5 py-2 bg-[#1a3a33] hover:bg-[#24504a] text-white text-sm font-medium rounded-xl transition-all disabled:opacity-50"
-              >
-                {approving ? <Loader size={16} className="animate-spin"/> : <Check size={16} />}
-                Approve
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {approval && <ToolApprovalPrompt key={approval.key} approval={approval} onResolved={() => setPendingApproval(null)} />}
 
       {/* Delete confirmation modal */}
       {pendingDelete && (

@@ -1,5 +1,5 @@
 import { loadKodingActionSettings } from '../utils/kodingActionSettings';
-import type { Conversation, ConversationMode, Message, OllamaModel, FileEntry, MemoryData, SearchSource, PluginMode } from '../types';
+import type { Conversation, ConversationMode, ConversationTurn, LiveConversationRun, EngineUsage, Message, OllamaModel, FileEntry, MemoryData, SearchSource, PluginMode, ReasoningSelection, ReasoningPreferences, KodingPlanMode, KodingToolPermission } from '../types';
 
 export interface ToolCallingTest {
   model: string;
@@ -99,7 +99,6 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 export interface ModelAssignments {
   chat: string;
-  chat_thinking: string;
   code: string;
   vision: string;
   extraction: string;
@@ -108,7 +107,6 @@ export interface ModelAssignments {
 
 export const MODEL_ASSIGNMENT_KEYS: (keyof ModelAssignments)[] = [
   'chat',
-  'chat_thinking',
   'code',
   'vision',
   'extraction',
@@ -117,7 +115,6 @@ export const MODEL_ASSIGNMENT_KEYS: (keyof ModelAssignments)[] = [
 
 export const MODEL_ASSIGNMENT_LABELS: Record<keyof ModelAssignments, string> = {
   chat: 'Chat',
-  chat_thinking: 'Chat (Thinking)',
   code: 'Code Generation',
   vision: 'Vision Analysis',
   extraction: 'Memory Extraction',
@@ -126,7 +123,6 @@ export const MODEL_ASSIGNMENT_LABELS: Record<keyof ModelAssignments, string> = {
 
 export const MODEL_ASSIGNMENT_ICONS: Record<keyof ModelAssignments, string> = {
   chat: '',
-  chat_thinking: '',
   code: '',
   vision: '',
   extraction: '',
@@ -139,6 +135,7 @@ export interface AppSettings {
   kasalixModelAssignments?: Record<string, string>;
   effectiveModelAssignments?: Record<string, string>;
   localEngine?: 'kasalix';
+  cloudMode?: 'auto' | 'local' | 'cloud';
   cloudModelAssignments?: Record<string, string>;
   updatedAt: number;
 }
@@ -337,10 +334,26 @@ export const api = {
     );
     return data.conversations;
   },
+  async syncConversations(known: Record<string, number>, conversationId: string | null) {
+    const url = `${API_BASE}/conversations/sync`;
+    const response = await fetch(url, authedFetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ known, conversationId }), signal: AbortSignal.timeout(6000),
+    }));
+    if (response.status === 404 || response.status === 405) return null;
+    return handleResponse<{ conversations: Conversation[]; deleted: string[]; liveRun: LiveConversationRun | null; reasoningPreferences?: ReasoningPreferences }>(response);
+  },
+  async saveReasoningPreference(model: string, value: string | boolean, onlyIfMissing?: boolean): Promise<ReasoningPreferences> {
+    const url = `${API_BASE}/auth/reasoning`;
+    return handleResponse(await fetch(url, authedFetch(url, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(6000), body: JSON.stringify({ model, value, onlyIfMissing }),
+    })));
+  },
 
-  async getConversation(id: string): Promise<Conversation> {
+  async getConversation(id: string, signal?: AbortSignal): Promise<Conversation> {
     const data = await handleResponse<{ conversation: Conversation }>(
-      await fetch(`${API_BASE}/conversations/${id}`, authedFetch(`${API_BASE}/conversations/${id}`))
+      await fetch(`${API_BASE}/conversations/${id}`, authedFetch(`${API_BASE}/conversations/${id}`, { signal }))
     );
     return data.conversation;
   },
@@ -372,6 +385,16 @@ export const api = {
       }))
     );
     return data.conversation;
+  },
+
+  async startRemoteKoding(conversationId: string, runId: string, content: string, options: {
+    reasoning?: ReasoningSelection; planMode: KodingPlanMode; toolPermission: KodingToolPermission;
+  }): Promise<void> {
+    const url = `${API_BASE}/chat/remote-koding`;
+    await handleResponse(await fetch(url, authedFetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId, runId, content, ...options, kodingActionSettings: loadKodingActionSettings() }),
+    })));
   },
 
   async updateConversation(
@@ -536,10 +559,13 @@ export const api = {
     }
   },
 
-  async checkSession(): Promise<{ authenticated: boolean; user?: UserProfile }> {
+  async checkSession(): Promise<{ authenticated: boolean; user?: UserProfile; unreachable?: boolean }> {
     try {
+      const url = `${API_BASE}/auth/me`;
+      const res = await fetch(url, authedFetch(url, { signal: AbortSignal.timeout(4000) }));
+      if (res.status >= 500) return { authenticated: false, unreachable: true };
       const data = await handleResponse<{ authenticated: boolean; user?: { id: string; username: string; color: string } }>(
-        await fetch(`${API_BASE}/auth/me`, authedFetch(`${API_BASE}/auth/me`))
+        res,
       );
       if (data.authenticated && data.user) {
         return {
@@ -548,8 +574,9 @@ export const api = {
         };
       }
       return { authenticated: false };
-    } catch {
-      return { authenticated: false };
+    } catch (error) {
+      const unreachable = error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError');
+      return { authenticated: false, unreachable };
     }
   },
 
@@ -727,7 +754,7 @@ streamChat(
     onChunk: (chunk: string) => void;
     onConversationId: (id: string) => void;
     onStage: (stage: string) => void;
-    onDone: () => void;
+    onDone: (receivedDone: boolean) => void;
     onError: (err: string) => void;
     /** Agent mode: fired when the AI starts a tool call */
     onAgentTool?: (call: { tool: string; args: Record<string, unknown> }) => void;
@@ -746,6 +773,7 @@ streamChat(
     onModelInfo?: (model: string, source: string) => void;
     /** Fired when the reply finishes with Ollama's real generation stats */
     onMetrics?: (m: { evalCount: number; evalDurationMs: number; tokensPerSecond: number }) => void;
+    onEngineUsage?: (conversationId: string, usage: EngineUsage, final: boolean) => void;
     /** Pages a web search used for this reply — shown as source links */
     onSources?: (sources: SearchSource[]) => void;
     /** Agent mode: fired when the planning phase produces a plan */
@@ -766,7 +794,9 @@ streamChat(
   planMode?: 'off' | 'on' | 'auto',
   toolPermission?: 'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit',
   pluginModeId?: string,
-  pluginItemId?: string
+  pluginItemId?: string,
+  reasoning?: ReasoningSelection,
+  turn?: ConversationTurn,
 ): Promise<void> {
   return (async () => {
     const profile = loadProfile();
@@ -806,9 +836,6 @@ streamChat(
         pluginModeId,
         pluginItemId,
         workspacePath,
-        // Auto (default): the backend decides per message whether thinking is
-        // needed. 'off' disables thinking entirely.
-        thinkingMode: localStorage.getItem('ai-chat:thinkingEnabled') === 'false' ? 'off' : 'auto',
         temperature,
         top_p,
         max_tokens,
@@ -818,6 +845,8 @@ streamChat(
         planMode: planMode || 'off',
         toolPermission: toolPermission || 'auto',
         kodingActionSettings: mode === 'agent' ? loadKodingActionSettings() : undefined,
+        reasoning,
+        turn,
       }),
       signal: controller.signal,
     }));
@@ -835,7 +864,8 @@ streamChat(
           try { clearSessionToken(); } catch {}
           window.dispatchEvent(new CustomEvent('auth:invalid'));
         }
-        callbacks.onError(`Chat request failed: ${res.statusText}`);
+        const detail = await res.json().catch(() => null);
+        callbacks.onError(typeof detail?.error === 'string' ? detail.error : `Chat request failed: ${res.statusText}`);
         return;
       }
 
@@ -868,8 +898,10 @@ streamChat(
             case 'model_info': callbacks.onModelInfo?.(parsed.model, parsed.source); break;
             case 'plan': callbacks.onPlan?.(parsed.plan); break;
             case 'metrics': callbacks.onMetrics?.({ evalCount: parsed.evalCount, evalDurationMs: parsed.evalDurationMs, tokensPerSecond: parsed.tokensPerSecond }); break;
+            case 'engine_usage_progress':
+            case 'engine_usage': callbacks.onEngineUsage?.(parsed.conversationId, parsed.usage, parsed.type === 'engine_usage'); break;
             case 'sources': callbacks.onSources?.(Array.isArray(parsed.sources) ? parsed.sources : []); break;
-            case 'done': callbacks.onDone(); return true;
+            case 'done': callbacks.onDone(true); return true;
             case 'error': callbacks.onError(parsed.error); return true;
           }
         } catch (e) {
@@ -908,7 +940,7 @@ streamChat(
         // (server crash, proxy drop, network blip), still end the stream so
         // the UI doesn't stay stuck in "replying" forever.
         if (!completed) {
-          callbacks.onDone();
+          callbacks.onDone(false);
         }
       } finally {
         clearWatchdogs();

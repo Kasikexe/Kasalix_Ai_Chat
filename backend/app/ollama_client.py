@@ -26,7 +26,7 @@ from .capabilities import (
 from .config import get_data_dir, ollama_base_url, uses_kasalix_engine
 from . import kasalix_client
 from .logger import error as log_error, info as log_info, warn as log_warn
-from .models import Message, ToolLoopMessage
+from .models import EngineUsage, Message, ToolLoopMessage
 
 
 # ─── Default num_ctx from settings ───────────────────────────
@@ -164,6 +164,8 @@ class StreamOptions:
     __slots__ = (
         "signal", "temperature", "top_p", "max_tokens", "think",
         "on_thinking", "base_url", "api_key", "on_metrics", "output_format", "on_finish_reason", "on_tool_delta",
+        "reasoning_effort",
+        "conversation_id", "on_usage",
     )
 
     def __init__(
@@ -180,12 +182,18 @@ class StreamOptions:
         output_format: dict[str, Any] | str | None = None,
         on_finish_reason: Callable[[str], None] | None = None,
         on_tool_delta: Callable[[], None] | None = None,
+        reasoning_effort: str | None = None,
+        conversation_id: str | None = None,
+        on_usage: Callable[[EngineUsage | None, bool], None] | None = None,
     ) -> None:
         self.signal = signal
         self.temperature = temperature
         self.top_p = top_p
         self.max_tokens = max_tokens
         self.think = think
+        self.reasoning_effort = reasoning_effort
+        self.conversation_id = conversation_id
+        self.on_usage = on_usage
         self.on_thinking = on_thinking
         self.base_url = base_url
         self.api_key = api_key
@@ -209,13 +217,28 @@ def _build_options(opts: StreamOptions, body: dict[str, Any]) -> None:
 class OllamaError(Exception):
     """Ollama API error — message matches the TS `Ollama error (status): text`."""
 
+def _configured_kasalix_context() -> int:
+    raw_context = os.environ.get("KASALIX_ENGINE_CONTEXT", "4096")
+    context = int(raw_context) if re.fullmatch(r"[0-9]{1,10}", raw_context) else 4096
+    return min(1_048_576, max(512, context))
+
+
+async def coding_context_window(model: str, cloud_endpoint: str | None) -> int | None:
+    if uses_kasalix_engine():
+        try:
+            return await kasalix_client.context_window(model, _configured_kasalix_context())
+        except (kasalix_client.EngineError, ValueError):
+            return None
+    if cloud_endpoint:
+        return None
+    configured = await _get_default_num_ctx()
+    return int(configured) if type(configured) in (int, float) and configured > 0 else None
+
 
 async def _kasalix_chat(model, messages, on_chunk, opts):
     try:
-        raw_context = os.environ.get("KASALIX_ENGINE_CONTEXT", "4096")
-        context = int(raw_context) if re.fullmatch(r"[0-9]{1,6}", raw_context) else 4096
         result = await kasalix_client.generate(model, convert_messages_for_ollama(messages), on_chunk, opts,
-                                               min(131072, max(512, context)))
+                                               _configured_kasalix_context())
         if opts.on_finish_reason and (reason := result.get("finishReason")):
             opts.on_finish_reason(reason)
         return result
@@ -473,7 +496,7 @@ async def stream_chat(
     if uses_kasalix_engine():
         result = await _kasalix_chat(model, messages, on_chunk, opts)
         if result["finishReason"] == "length" and opts.output_format is None and opts.on_finish_reason is None:
-            on_chunk("\n\n_The engine reached its output limit._")
+            on_chunk("\n\n_The engine reached the loaded context limit._")
         return
     body: dict[str, Any] = {
         "model": model,

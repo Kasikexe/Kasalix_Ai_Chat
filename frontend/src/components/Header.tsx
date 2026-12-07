@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Menu, Brain, Download, Smartphone, Wifi, Info, History, Bug, Lightbulb, BarChart3, MoreVertical } from 'lucide-react';
+import { Menu, Download, Smartphone, Wifi, Info, History, Bug, Lightbulb, BarChart3, MoreVertical } from 'lucide-react';
 import { openExternal, NEW_ISSUE_URL, IDEAS_URL, REPO_URL } from '../utils/openExternal';
 import type { Conversation } from '../types';
 import { AboutModal } from './AboutModal';
@@ -8,12 +8,7 @@ import { PollModal } from './PollModal';
 
 interface HeaderProps {
  onMenuClick: () => void;
- thinkingEnabled: boolean;
- onToggleThinking: () => void;
  conversation?: Conversation | null;
- hideThinking?: boolean;
- /** False when the chat model can't do thinking — hides the toggle entirely */
- thinkingSupported?: boolean;
  /** Open the server-configuration screen (both desktop + mobile clients) */
  onConfigureServer?: () => void;
 }
@@ -38,7 +33,7 @@ function GithubIcon({ size = 18 }: { size?: number }) {
 }
 
 export function Header({
- onMenuClick, thinkingEnabled, onToggleThinking, conversation, hideThinking, thinkingSupported, onConfigureServer
+ onMenuClick, conversation, onConfigureServer
 }: HeaderProps) {
  const [exportOpen, setExportOpen] = useState(false);
  const [aboutOpen, setAboutOpen] = useState(false);
@@ -164,27 +159,6 @@ export function Header({
  </div>
  )}
  </div>
- )}
-
- {/* Thinking mode toggle — always visible; grayed out when model lacks support */}
- {!hideThinking && (
- <button
- onClick={onToggleThinking}
- disabled={thinkingSupported === false}
- className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
- thinkingSupported === false
- ? 'bg-gray-800/50 text-gray-600 border border-gray-800 cursor-not-allowed opacity-50'
- : thinkingEnabled
- ? 'bg-purple-900/40 text-[#9bb8d6] border border-purple-700'
- : 'bg-gray-800 text-gray-400 border border-gray-700 hover:bg-gray-700'
- }`}
- title={thinkingSupported === false ? 'This model does not support thinking mode' : thinkingEnabled ? 'Thinking: Auto — activates only when a question needs reasoning' : 'Thinking: Off — always direct answers'}
- >
- <Brain size={14} />
- <span className="hidden sm:inline">
- {thinkingEnabled ? 'Auto' : 'Off'}
- </span>
- </button>
  )}
 
  {/* Download client apps button — desktop only (mobile: in the ⋯ menu) */}

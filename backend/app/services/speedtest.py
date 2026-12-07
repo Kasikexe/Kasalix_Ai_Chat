@@ -25,7 +25,6 @@ from ..ollama_client import StreamOptions, chat
 # ─── Model Assignment Keys ──────────────────────────────────
 ASSIGNMENT_LABELS: dict[str, str] = {
     "chat": "Chat",
-    "chat_thinking": "Chat (Thinking)",
     "code": "Code Generation",
     "vision": "Vision Analysis",
     "search": "Web Search",
@@ -34,7 +33,6 @@ ASSIGNMENT_LABELS: dict[str, str] = {
 
 ASSIGNMENT_ICONS: dict[str, str] = {
     "chat": "💬",
-    "chat_thinking": "🧠",
     "code": "💻",
     "vision": "👁️",
     "search": "🌐",
@@ -136,14 +134,14 @@ SPEED_TESTS: list[dict[str, Any]] = [
          {"role": "system", "content": "You are a helpful AI assistant. Respond concisely."},
          {"role": "user", "content": "Great, thanks for your help!"},
      ]},
-    {"id": "logic-puzzle", "name": "Logic Puzzle", "description": "A reasoning problem — tests the thinking model's depth",
-     "assignmentKey": "chat_thinking", "category": "long", "needsImage": False,
+    {"id": "logic-puzzle", "name": "Logic Puzzle", "description": "A reasoning problem — tests the Chat model's depth",
+     "assignmentKey": "chat", "category": "long", "needsImage": False,
      "messages": [
          {"role": "system", "content": "You are a logical reasoning assistant. Think step by step."},
          {"role": "user", "content": "If a train leaves Station A traveling at 60 mph and another train leaves Station B 100 miles away traveling at 40 mph towards each other, at what distance from Station A will they meet?"},
      ]},
     {"id": "math-problem", "name": "Math Problem", "description": "Multi-step calculation — tests reasoning speed",
-     "assignmentKey": "chat_thinking", "category": "long", "needsImage": False,
+     "assignmentKey": "chat", "category": "long", "needsImage": False,
      "messages": [
          {"role": "system", "content": "You are a math assistant. Show your work clearly."},
          {"role": "user", "content": "A rectangle has a perimeter of 48 cm. Its length is 6 cm longer than its width. What is the area of the rectangle?"},

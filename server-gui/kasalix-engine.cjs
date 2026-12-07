@@ -11,6 +11,7 @@ const repository = 'Kasikexe/KasalixAiEngine';
 const installerName = 'KasalixAiEngine-Setup.exe';
 const loopback = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/;
 const versionPattern = /^v?(\d+\.\d+\.\d+)$/;
+const modelSettingsFile = 'engine-model-settings.json';
 
 // The installed tray app only exposes request cancellation over HTTP. Resolve
 // its listener back to the same-user desktop process before stopping its tree.
@@ -46,25 +47,64 @@ async function fileExists(file) {
   return file && (await fs.promises.stat(file).catch(() => null))?.isFile();
 }
 
-function localStatus(baseUrl) {
-  return new Promise((resolve) => {
-    const request = http.get(`${baseUrl}/api/status`, { agent: false, timeout: 2000 }, (response) => {
+function localJson(baseUrl, route, timeout = 2000) {
+  return new Promise((resolve, reject) => {
+    const disconnected = () => reject(new Error('Kasalix AI Engine disconnected. Try again.'));
+    const request = http.get(`${baseUrl}${route}`, { agent: false, timeout }, (response) => {
       let body = '';
       response.setEncoding('utf8');
       response.on('data', (chunk) => {
         body += chunk;
-        if (body.length > 64_000) request.destroy();
+        if (body.length > 4_000_000) request.destroy();
       });
       response.on('end', () => {
-        try { resolve(response.statusCode === 200 ? JSON.parse(body) : null); }
-        catch { resolve(null); }
+        try { resolve({ status: response.statusCode, data: response.statusCode === 200 ? JSON.parse(body) : null }); }
+        catch { reject(new Error('Kasalix AI Engine returned invalid data.')); }
       });
-      response.on('error', () => resolve(null));
+      response.on('error', disconnected);
     });
     request.on('timeout', () => request.destroy());
-    request.on('error', () => resolve(null));
-    request.on('close', () => resolve(null));
+    request.on('error', disconnected);
+    request.on('close', disconnected);
   });
+}
+
+function validateModelSettings(model, options, settings) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid model settings.');
+  const { context, mtp, vision, editDraft, tuning = {}, temperature, top_p, cache_prompt } = settings;
+  const range = (label, value, min, max, integer = false) => {
+    if (value !== undefined && (!Number.isFinite(value) || value < min || value > max
+        || (integer && !Number.isInteger(value)))) {
+      throw new Error(`${label} must be ${integer ? 'a whole number' : 'a number'} from ${min} to ${max}.`);
+    }
+  };
+  const toggle = (label, value, supported = true) => {
+    if (value !== undefined && typeof value !== 'boolean') throw new Error(`Choose a value for ${label}.`);
+    if (value === true && !supported) throw new Error(`${label} is unavailable for this model.`);
+  };
+  const limit = model.maxContext || 131_072;
+  range('Context size', context, Math.min(512, limit), limit, true);
+  toggle('MTP', mtp, model.supportsMtp === true);
+  toggle('Vision', vision, model.supportsImages === true);
+  toggle('Edit drafting', editDraft, model.supportsEditDraft === true);
+  toggle('Prompt caching', cache_prompt);
+  range('Temperature', temperature, 0, 2);
+  range('Top P', top_p, 0, 1);
+  if (mtp && editDraft) throw new Error('Choose MTP or edit drafting for this model.');
+  if (!tuning || typeof tuning !== 'object' || Array.isArray(tuning)) throw new Error('Invalid tuning overrides.');
+  for (const [id, value] of Object.entries(tuning)) {
+    if (!Object.hasOwn(options, id) || !model.tuningOptions?.includes(id)) {
+      throw new Error(`Tuning option ${id} is unavailable for this model.`);
+    }
+    const field = options[id];
+    if (Array.isArray(field.choices)) {
+      if (!field.choices.includes(value)) throw new Error(`Choose a value for ${field.label}.`);
+    } else {
+      range(field.label, value, field.min, field.max, field.type === 'integer');
+    }
+  }
+  if (tuning.microBatchSize > tuning.batchSize) throw new Error('Prompt microbatch must fit within the prompt batch.');
+  return { context, mtp, vision, editDraft, tuning, temperature, top_p, cache_prompt };
 }
 
 function newer(remote, local) {
@@ -86,6 +126,7 @@ function makeEngineManager(userData, network) {
   const descriptor = localAppData && path.join(localAppData, 'KasalixAiEngine', 'connection.json');
   const downloads = path.join(userData, 'engine-downloads');
   const receipt = path.join(downloads, 'installed.json');
+  const settingsPath = path.join(userData, modelSettingsFile);
   let operation;
 
   async function executable() {
@@ -110,9 +151,55 @@ function makeEngineManager(userData, network) {
     const record = override ? { baseUrl: override, apiVersion: 1 } : await readJson(descriptor);
     const match = record?.apiVersion === 1 && loopback.exec(record.baseUrl);
     if (!match || Number(match[1]) > 65535 || (!override && !record.instanceId)) return null;
-    const status = await localStatus(record.baseUrl);
+    const status = await localJson(record.baseUrl, '/api/status').then(result => result.data).catch(() => null);
     if (status?.apiVersion !== 1 || !status.instanceId || (!override && status.instanceId !== record.instanceId)) return null;
-    return { status, port: match[1] };
+    return { status, port: match[1], baseUrl: record.baseUrl };
+  }
+
+  async function modelSettingsMetadata() {
+    const live = await connection();
+    if (!live) throw new Error('Open Kasalix AI Engine to edit model settings.');
+    const [schema, catalog] = await Promise.all([
+      localJson(live.baseUrl, '/api/settings', 10_000),
+      localJson(live.baseUrl, '/api/models', 10_000),
+    ]);
+    if (schema.status === 404) throw new Error('Update Kasalix AI Engine to edit advanced model settings.');
+    if (!schema.data?.tuningOptions || !Array.isArray(catalog.data?.models)) {
+      throw new Error('Kasalix AI Engine could not provide model settings.');
+    }
+    return { tuningOptions: schema.data.tuningOptions, models: catalog.data.models.filter(model => model.id && !model.error) };
+  }
+
+  function readModelSettings() {
+    try {
+      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid model settings file.');
+      return settings;
+    } catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    }
+  }
+
+  async function getModelSettings() {
+    return { ...await modelSettingsMetadata(), profiles: readModelSettings() };
+  }
+
+  async function saveModelSettings(id, settings) {
+    const { models, tuningOptions } = await modelSettingsMetadata();
+    const model = models.find(entry => entry.id === id);
+    if (!model) throw new Error('Select an available Kasalix model.');
+    const profile = validateModelSettings(model, tuningOptions, settings);
+    // Keep the read and atomic replacement together so saves for different models cannot overwrite each other.
+    const profiles = { ...readModelSettings(), [id]: profile };
+    const temporary = settingsPath + '.tmp';
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(profiles, null, 2), 'utf8');
+      fs.renameSync(temporary, settingsPath);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+    return { success: true, profile };
   }
 
   async function running() {
@@ -262,7 +349,7 @@ function makeEngineManager(userData, network) {
     }
   }
 
-  return { supported, running, status, start, restart, updateInfo, prepare };
+  return { supported, running, status, start, restart, updateInfo, prepare, getModelSettings, saveModelSettings };
 }
 
-module.exports = { makeEngineManager };
+module.exports = { makeEngineManager, modelSettingsFile };

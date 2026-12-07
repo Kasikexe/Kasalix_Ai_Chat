@@ -150,7 +150,7 @@ class TestContextBudget:
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "yo"},
         ]
-        result = prune_to_budget(msgs)
+        result = prune_to_budget(msgs, 16_000)
         assert result["messages"] == msgs
 
     def test_oversized_history_prunes_oldest_keeps_newest(self):
@@ -158,7 +158,7 @@ class TestContextBudget:
         msgs = [{"role": "system", "content": "sys"}] + [
             {"role": "user", "content": f"msg{i}:{big}"} for i in range(20)
         ]
-        pruned = prune_to_budget(msgs)["messages"]
+        pruned = prune_to_budget(msgs, 16_000)["messages"]
         assert pruned[0]["role"] == "system"
         non_system = [m for m in pruned if m["role"] != "system"]
         assert len(non_system) >= 1
@@ -176,7 +176,7 @@ class TestContextBudget:
         msgs = [{"role": "system", "content": "sys"}] + [
             {"role": "user", "content": f"msg{i}:{big}"} for i in range(20)
         ] + [{"role": "user", "content": f"[TOOL RESULT — preview_screenshot]\nScreenshot.\n\n{marker}"}]
-        pruned = prune_to_budget(msgs)["messages"]
+        pruned = prune_to_budget(msgs, 16_000)["messages"]
         assert "[TOOL RESULT — preview_screenshot]" in pruned[-1]["content"]
         assert marker in pruned[-1]["content"]
         # The oldest oversize text was still pruned
@@ -193,7 +193,7 @@ class TestContextBudget:
             *[ {"role": "user", "content": f"old{i}:{big}"} for i in range(10) ],
             {"role": "user", "content": "[TOOL RESULT — preview_screenshot]\n" + filler + "\n\n" + marker},
         ]
-        result = prune_to_budget(msgs)["messages"]
+        result = prune_to_budget(msgs, 16_000)["messages"]
         shots = [m for m in result if "[TOOL RESULT — preview_screenshot]" in m["content"]]
         assert len(shots) == 1
         assert marker in shots[0]["content"], "base64 truncated by pruning — image would be corrupt"
@@ -308,13 +308,7 @@ class TestAgentPromptGuards:
 
 
 class TestChurnBreaker:
-    """Consecutive-failure guard state exists and the compact notice is once-per-run."""
-
-    def test_compact_notice_emitted_once(self):
-        import ast
-        src = open("app/agent.py", encoding="utf-8").read()
-        assert "compact_notice_shown = True" in src
-        assert 'compact_result["didCompact"] and iter > 0 and not compact_notice_shown' in src
+    """Consecutive-failure guard state exists."""
 
     def test_fail_streak_breaker_present(self):
         src = open("app/agent.py", encoding="utf-8").read()

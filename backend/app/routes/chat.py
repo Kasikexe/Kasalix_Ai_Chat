@@ -3,33 +3,50 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import json
 import os
 import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ..agent import get_background_processes, resolve_pending_approval, resolve_pending_question, resolve_browser_action, close_conversation_resources
+from ..agent import get_background_processes, resolve_pending_approval, resolve_pending_question, resolve_browser_action, close_conversation_resources, resolve_workspace_root
 from ..attachments import persist_data_urls, strip_image_markers
 from ..deps import user_id_from_request
 from ..extractor import extract_memory_from_turn
 from ..logger import error as log_error, info as log_info
 from ..memory import get_memory, update_memory, plugin_memory_id
-from ..model_assignments import get_resolved_model
+from ..model_assignments import get_model_assignment, get_resolved_model
 from ..ollama_client import StreamOptions, chat as ollama_chat
 from ..pipeline import run_pipeline
 from ..settings_store import get_cloud_settings
 from ..storage import add_message, create_conversation, get_conversation, update_conversation
-from ..models import make_message
+from ..models import EngineUsage, PromptCache, ToolActivity, make_message
 from ..services.plugins.manager import list_plugin_modes
+from ..services.session_log import finish_tool_activity, tool_argument_summary
 
 router = APIRouter()
 
 # Active agent/chat runs keyed by conversationId. The frontend's Stop button
 # calls POST /chat/stop, which sets the matching abort event.
 active_runs: dict[str, dict[str, Any]] = {}
+
+
+def active_run_preview(conversation_id: str, owner: str) -> dict[str, Any] | None:
+    run = active_runs.get(conversation_id)
+    if not run or run["ownerId"] != owner or run["state"]["reply_saved"]:
+        return None
+    state = run["state"]
+    return {
+        "conversationId": conversation_id, "startedAt": run["startedAt"], "stage": state["current_stage"],
+        "elapsedMs": int(time.time() * 1000) - run["startedAt"], "userTimestamp": run.get("userTimestamp"),
+        "content": state["full_response"][-32_000:], "thinking": state["full_thinking"][-24_000:],
+        "thinkingActive": state["thinking_active"], "timeline": state["timeline"],
+        "engineUsage": state.get("engine_usage"), "approval": state.get("approval"),
+    }
 
 
 # What counts as a CLOUD failure. This used to match "ollama error" anywhere in
@@ -69,36 +86,100 @@ async def background_processes() -> dict:
 
 @router.post("")
 async def chat_route(request: Request) -> Any:
+    return await _start_chat(request)
+
+
+@router.post("/remote-koding")
+async def start_remote_koding(request: Request) -> Any:
+    return await _start_chat(request, remote=True)
+
+
+@router.get("/remote-koding/{conversation_id}/{run_id}")
+async def remote_koding_status(conversation_id: str, run_id: str, request: Request, summary: bool = False) -> JSONResponse:
+    owner = user_id_from_request(request)
+    conversation = await get_conversation(conversation_id, owner)
+    if not conversation or conversation.get("mode") != "agent":
+        return JSONResponse({"error": "Koding session not found"}, status_code=404)
+    record = (conversation.get("remoteRuns") or {}).get(run_id)
+    if not record:
+        return JSONResponse({"error": "Run not found"}, status_code=404)
+    result = {**record, "id": run_id}
+    active = active_runs.get(conversation_id)
+    if record["status"] == "running":
+        if not active or active.get("remoteId") != run_id or active["ownerId"] != owner:
+            result.update(status="interrupted", error="The PC server restarted before Koding finished.")
+        elif not summary:
+            state = active["state"]
+            result.update(stage=state["current_stage"], content=state["full_response"][-24_000:], thinking=state["full_thinking"][-24_000:],
+                          timeline=state["timeline"], engineUsage=state.get("engine_usage"))
+    if summary:
+        result = {"id": run_id, "status": result["status"]}
+    return JSONResponse(result)
+
+
+async def _start_chat(request: Request, *, remote: bool = False) -> Any:
     conv_id: str | None = None
     conv_mode = "chat"
     conv_workspace_path: str | None = None
+    run: dict[str, Any] | None = None
 
     try:
         owner_id = user_id_from_request(request)
         body = await read_json_object(request)
         if body is None:
             return JSONResponse({"error": "Request body must be a JSON object"}, status_code=400)
+        remote_id = None
+        replace_from: int | None = None
+        if remote:
+            remote_id = body.get("runId")
+            project = body.get("conversationId")
+            content = body.get("content")
+            if (not isinstance(project, str) or not isinstance(remote_id, str) or not re.fullmatch(r"[a-f0-9]{32}", remote_id)
+                    or not isinstance(content, str) or not content.strip()):
+                return JSONResponse({"error": "A saved Koding session, run ID and message are required"}, status_code=400)
+            saved = await get_conversation(project, owner_id)
+            if not saved or saved.get("mode") != "agent" or not saved.get("workspacePath"):
+                return JSONResponse({"error": "Saved Koding project not found"}, status_code=404)
+            if remote_id in (saved.get("remoteRuns") or {}):
+                return JSONResponse({"runId": remote_id, "conversationId": project}, status_code=202)
+            workspace = saved["workspacePath"]
+            if not os.path.isabs(workspace) or not resolve_workspace_root(workspace) or not os.path.isdir(workspace):
+                return JSONResponse({"error": "This project folder is unavailable on the PC"}, status_code=409)
+            model = await get_model_assignment("chat") or saved.get("model")
+            body = {key: body.get(key) for key in ("reasoning", "kodingActionSettings", "temperature", "top_p",
+                                                  "max_tokens", "planMode", "toolPermission")}
+            body.update(model=model, mode="agent", autoApply=True, conversationId=project,
+                        messages=[{"role": "user", "content": content.strip()}])
         model: str = body.get("model") or ""
         messages: list[dict[str, Any]] = body.get("messages") or []
         if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
             return JSONResponse({"error": "messages must be a list of objects"}, status_code=400)
         provided_conv_id: str | None = body.get("conversationId")
-        thinking_enabled: bool = body.get("thinkingEnabled") is True
-        thinking_mode = (
-            "off"
-            if body.get("thinkingMode") == "off" or (body.get("thinkingMode") is None and not thinking_enabled)
-            else "auto"
-        )
+        turn = body.get("turn")
+        if provided_conv_id and turn is not None:
+            if not isinstance(turn, dict) or type(turn.get("messageCount")) is not int:
+                return JSONResponse({"error": "Invalid conversation revision"}, status_code=400)
+            replace_from = turn.get("replaceFrom")
+            if replace_from is not None and type(replace_from) is not int:
+                return JSONResponse({"error": "Invalid message to replace"}, status_code=400)
         mode = "agent" if body.get("mode") == "agent" else "chat"
+        selection = body.get("reasoning", body.get("kodingReasoning") if mode == "agent" else None)
+        reasoning = None
+        if isinstance(selection, dict) and isinstance(selection.get("model"), str):
+            effort, enabled = selection.get("effort"), selection.get("enabled")
+            if isinstance(effort, str) and effort:
+                reasoning = {"model": selection["model"], "effort": effort}
+            elif isinstance(enabled, bool):
+                reasoning = {"model": selection["model"], "enabled": enabled}
         req_workspace_path: str | None = body.get("workspacePath")
         temperature = body.get("temperature")
         top_p = body.get("top_p")
         max_tokens = body.get("max_tokens")
         user_name = body.get("userName")
-        planning_enabled: bool = body.get("planningEnabled") is True
         auto_apply: bool = body.get("autoApply") is True
         plan_mode = body.get("planMode")
         plan_mode = "on" if plan_mode == "on" else ("auto" if plan_mode == "auto" else "off")
+        planning_enabled: bool = plan_mode != "off" if remote else body.get("planningEnabled") is True
         tool_permission = body.get("toolPermission")
         tool_permission = (
             tool_permission
@@ -120,6 +201,8 @@ async def chat_route(request: Request) -> Any:
             conv_id = provided_conv_id
             conv_mode = existing.get("mode") or "chat"
             conv_workspace_path = existing.get("workspacePath") or req_workspace_path
+            if remote:
+                messages = [*existing["messages"], *messages]
             plugin_mode_id = existing.get("pluginModeId")
             plugin_selection = existing.get("pluginSelection")
             if selected_id and plugin_selection and selected_id != plugin_selection.get("id"):
@@ -127,7 +210,8 @@ async def chat_route(request: Request) -> Any:
             if selected_id and not plugin_selection and existing.get("messages"):
                 return JSONResponse({"error": "Choose an item before starting the conversation"}, status_code=409)
             agent_state = existing.get("agentState")
-            if existing.get("mode") == "agent" and isinstance(agent_state, dict) and agent_state.get("history"):
+            if (replace_from is None and existing.get("mode") == "agent" and isinstance(agent_state, dict)
+                    and (agent_state.get("history") or agent_state.get("pendingPlan"))):
                 resume_state = agent_state
             # First message in an agent session: agentState is None (every
             # create_conversation sets it so) — .get() on None crashed with
@@ -209,51 +293,87 @@ async def chat_route(request: Request) -> Any:
                   "originalContent": write.get("originalContent"), "expectedContent": latest,
                   "snapshotAvailable": snapshot_available})
 
-        last_message = messages[-1]
-        if last_message.get("role") == "user" and conv_id:
-            # Attached images move to disk (content-addressed) and the message
-            # keeps a small [image:<filename>] reference — see app/attachments.py.
-            saved_content = persist_data_urls(last_message.get("content", ""))
-            await add_message(conv_id, owner_id, make_message("user", saved_content))
-
         active_conv_id = conv_id
+        if remote_id and remote_id in (existing.get("remoteRuns") or {}):
+            return JSONResponse({"runId": remote_id, "conversationId": active_conv_id}, status_code=202)
+        engine_conversation_id = sha256(json.dumps([owner_id, active_conv_id]).encode("utf-8")).hexdigest()
         # Reject a new run while the previous one for this conversation is
         # still executing — otherwise a "stuck" agent (long thinking, churn)
         # keeps running in the background and a new message appears to be
         # ignored (the old run's output keeps streaming over it).
         existing_run = active_runs.get(conv_id)
-        if existing_run and not existing_run["signal"].is_set():
+        if existing_run:
+            if remote_id and existing_run.get("remoteId") == remote_id and existing_run["ownerId"] == owner_id:
+                return JSONResponse({"runId": remote_id, "conversationId": active_conv_id}, status_code=202)
             log_info("[chat] Rejected new message — previous run still executing")
             return JSONResponse({"error": "A response is still being generated for this conversation. Press stop first, then send your message."}, status_code=409)
-        # Mutable state holder so the pipeline callbacks can update the
-        # response accumulated so far (nonlocal reassignment isn't allowed
-        # inside lambdas). Shared by the generator and save_partial.
-        state = {"full_response": "", "full_thinking": "", "current_stage": "", "partial_saved": False, "sources": []}
+        if provided_conv_id and turn is not None:
+            current = existing["messages"]
+            if turn["messageCount"] != len(current) or turn.get("lastTimestamp") != (current[-1].get("timestamp") if current else None):
+                return JSONResponse({"error": "This conversation changed on another device. Review the latest messages and try again."}, status_code=409)
+            if replace_from is not None and (not 0 <= replace_from < len(current) or current[replace_from]["role"] != "user"
+                                             or messages[-1].get("role") != "user"):
+                return JSONResponse({"error": "Invalid message to replace"}, status_code=400)
+
+        timeline: list[ToolActivity] = []
+        state = {"full_response": "", "full_thinking": "", "thinking_active": False, "current_stage": "", "reply_saved": False,
+                 "sources": [], "timeline": timeline}
         signal = asyncio.Event()
 
-        if active_conv_id:
-            active_runs[active_conv_id] = {"signal": signal, "ownerId": owner_id}
+        run = {"signal": signal, "ownerId": owner_id, "remoteId": remote_id, "state": state,
+               "startedAt": int(time.time() * 1000)}
+        active_runs[active_conv_id] = run
+        last_message = messages[-1]
+        if last_message.get("role") == "user":
+            saved_content = persist_data_urls(last_message.get("content", ""))
+            saved_conversation = await add_message(active_conv_id, owner_id, make_message("user", saved_content), replace_from=replace_from)
+            if saved_conversation:
+                run["userTimestamp"] = saved_conversation["messages"][-1]["timestamp"]
+
+        remote_records = {}
+        if remote_id:
+            remote_records = dict(list((existing.get("remoteRuns") or {}).items())[-19:])
+            remote_records[remote_id] = {"status": "running", "startedAt": int(time.time() * 1000)}
+            await update_conversation(active_conv_id, owner_id, {"remoteRuns": remote_records})
 
         last_agent_state: dict[str, Any] | None = None
-
-        def save_partial() -> None:
-            if state["partial_saved"] or not state["full_response"] or not active_conv_id:
-                return
-            state["partial_saved"] = True
-            asyncio.create_task(
-                add_message(
-                    active_conv_id,
-                    owner_id,
-                    make_message("assistant", state["full_response"] + " [stopped]", thinking=state["full_thinking"] or None, sources=state["sources"] or None),
-                )
-            )
+        checkpoint_task: asyncio.Task | None = None
+        checkpoint_closed = False
 
         async def stream_generator():
 
             queue: asyncio.Queue[str | None] = asyncio.Queue()
+            last_usage: EngineUsage | None = None
+            reply_meta: dict[str, Any] = {}
+            saved_cache: PromptCache | None = existing.get("sessionPromptCache") if provided_conv_id else None
+            session_cache = saved_cache
+
+            async def save_reply(stopped: bool = False) -> None:
+                nonlocal saved_cache
+                if state["reply_saved"]:
+                    return
+                has_reply = bool(state["full_response"] or timeline)
+                if session_cache is not None and session_cache != saved_cache:
+                    await update_conversation(active_conv_id, owner_id, {"sessionPromptCache": session_cache}, touch=not has_reply)
+                    saved_cache = session_cache
+                if not has_reply:
+                    return
+                content = state["full_response"]
+                if stopped and content:
+                    content += " [stopped]"
+                activity = [{**event, "status": "error" if event["status"] == "running" else event["status"]}
+                            for event in timeline]
+                await add_message(
+                    active_conv_id, owner_id,
+                    make_message("assistant", content, thinking=state["full_thinking"] or None,
+                                 sources=state["sources"] or None, durationMs=int(time.time() * 1000) - run["startedAt"],
+                                 **reply_meta, **({"timeline": activity} if conv_mode == "agent" else {}),
+                                 **({"engineUsage": last_usage} if last_usage is not None else {})),
+                )
+                state["reply_saved"] = True
 
             def emit(data: dict[str, Any]) -> None:
-                if signal.is_set():
+                if remote or signal.is_set():
                     return
                 queue.put_nowait(f"data: {json.dumps(data, ensure_ascii=False)}\n\n")
 
@@ -279,7 +399,6 @@ async def chat_route(request: Request) -> Any:
                             if not signal.is_set():
                                 signal.set()
                                 log_info("[chat] Client disconnected, aborting pipeline")
-                                save_partial()
                             return
                 except Exception:  # noqa: BLE001
                     pass
@@ -287,17 +406,21 @@ async def chat_route(request: Request) -> Any:
             def on_chunk(chunk: str) -> None:
                 if signal.is_set():
                     return
+                state["thinking_active"] = False
                 state["full_response"] += chunk
                 emit({"type": "chunk", "content": chunk})
 
             def on_thinking(chunk: str) -> None:
                 if signal.is_set():
                     return
+                state["thinking_active"] = True
                 state["full_thinking"] += chunk
                 emit({"type": "thinking", "content": chunk})
 
             def on_stage(stage: str) -> None:
                 state["current_stage"] = stage
+                if stage not in ("agent:thinking", "agent:working", "agent:plan", "chat:thinking"):
+                    state["thinking_active"] = False
                 emit({"type": "stage", "stage": stage})
 
             def on_metrics(metrics: dict[str, Any]) -> None:
@@ -306,12 +429,28 @@ async def chat_route(request: Request) -> Any:
                 eval_count = int(metrics.get("eval_count") or 0)
                 eval_duration_ns = int(metrics.get("eval_duration_ns") or 0)
                 if eval_count > 0 and eval_duration_ns > 0:
+                    reply_meta.update(evalCount=eval_count, tokensPerSecond=round(eval_count / (eval_duration_ns / 1e9), 1))
                     emit({
                         "type": "metrics",
                         "evalCount": eval_count,
                         "evalDurationMs": round(eval_duration_ns / 1e6),
-                        "tokensPerSecond": round(eval_count / (eval_duration_ns / 1e9), 1),
+                        "tokensPerSecond": reply_meta["tokensPerSecond"],
                     })
+
+            def on_usage(usage: EngineUsage | None, completed: bool = True) -> None:
+                nonlocal last_usage, session_cache
+                if completed:
+                    last_usage = usage
+                if usage is not None:
+                    cache = usage.get("promptCache")
+                    if completed and cache and cache["cachedTokens"] + cache["uncachedTokens"] > 0:
+                        cached = cache["cachedTokens"] + (session_cache["cachedTokens"] if session_cache else 0)
+                        uncached = cache["uncachedTokens"] + (session_cache["uncachedTokens"] if session_cache else 0)
+                        session_cache = {"cachedTokens": cached, "uncachedTokens": uncached, "hitRate": cached / (cached + uncached)}
+                    if session_cache is not None:
+                        usage = {**usage, "sessionPromptCache": session_cache}
+                    state["engine_usage"] = usage
+                    emit({"type": "engine_usage_progress", "conversationId": active_conv_id, "usage": usage})
 
             def on_narration(text: str) -> None:
                 if signal.is_set():
@@ -323,6 +462,29 @@ async def chat_route(request: Request) -> Any:
             def on_notice(text: str) -> None:
                 if not signal.is_set():
                     emit({"type": "agent_notice", "content": text})
+
+            def on_tool(call: dict[str, Any]) -> None:
+                state["thinking_active"] = False
+                tool, args = call.get("tool"), call.get("args")
+                if isinstance(tool, str):
+                    timeline.append({"type": "tool", "tool": tool,
+                                     "args": tool_argument_summary(tool, args if isinstance(args, dict) else {}),
+                                     "status": "running"})
+                emit({"type": "agent_tool", "tool": tool, "args": args})
+
+            def on_tool_result(result: dict[str, Any]) -> None:
+                tool, ok = result.get("tool"), bool(result.get("ok"))
+                finish_tool_activity(timeline, tool, ok)
+                emit({"type": "agent_tool_result", "tool": tool, "ok": ok, "output": result.get("output")})
+
+            def on_model_info(model: str, source: str) -> None:
+                reply_meta.update(generatedBy=model, modelSource=source)
+                emit({"type": "model_info", "model": model, "source": source})
+
+            def on_approval_request(key: str, tool: str, args: dict[str, Any]) -> None:
+                state["thinking_active"] = False
+                state["approval"] = {"key": key, "tool": tool, "args": args}
+                emit({"type": "agent_approval_request", **state["approval"]})
 
             def on_sources(sources: list[dict[str, str]]) -> None:
                 # Pages the web search actually used. Kept in run state so they
@@ -338,26 +500,28 @@ async def chat_route(request: Request) -> Any:
                 emit({"type": "sources", "sources": state["sources"]})
 
             def on_resume_state(resume: dict[str, Any]) -> None:
-                nonlocal last_agent_state
+                nonlocal last_agent_state, checkpoint_task
                 last_agent_state = resume
-                if active_conv_id:
-                    asyncio.create_task(
-                        update_conversation(active_conv_id, owner_id, {"agentState": resume})
-                    )
+
+                async def save_checkpoint() -> None:
+                    if not checkpoint_closed and last_agent_state is resume and active_runs.get(active_conv_id) is run:
+                        await update_conversation(active_conv_id, owner_id, {"agentState": resume}, touch=False)
+
+                checkpoint_task = asyncio.create_task(save_checkpoint())
 
             # Run the pipeline as a background task so SSE chunks are yielded
             # to the client the moment they are emitted — not after generation
             # finishes. The queue is the bridge between the two.
             async def run_pipeline_task() -> None:
+                nonlocal checkpoint_closed
+                terminal = {"status": "stopped"}
                 try:
-                    result = await run_pipeline(
+                    await run_pipeline(
                         {
                             "model": model,
                             "messages": pipeline_messages,
                             "mode": conv_mode,
                             "workspacePath": conv_workspace_path,
-                            "thinkingEnabled": thinking_enabled,
-                            "thinkingMode": thinking_mode,
                             "signal": signal,
                             "onStage": on_stage,
                             "onChunk": on_chunk,
@@ -369,43 +533,49 @@ async def chat_route(request: Request) -> Any:
                             "userName": user_name,
                             "planningEnabled": planning_enabled,
                             "autoApply": auto_apply,
-                            "onAgentTool": lambda call: emit({"type": "agent_tool", "tool": call.get("tool"), "args": call.get("args")}),
-                            "onToolResult": lambda r: emit({"type": "agent_tool_result", "tool": r.get("tool"), "ok": bool(r.get("ok")), "output": r.get("output")}),
+                            "onAgentTool": on_tool,
+                            "onToolResult": on_tool_result,
                             "onFileWritten": lambda w: on_file_written(w, emit),
                             "onAgentCommand": lambda cmd: emit({"type": "agent_command", "command": cmd.get("command"), "output": cmd.get("output"), "failed": cmd.get("failed")}),
                             "onQuestion": lambda key, q: emit({"type": "agent_question", "key": key, "question": q}),
-                            "onApprovalRequest": lambda key, tool, args: emit({"type": "agent_approval_request", "key": key, "tool": tool, "args": args}),
-                            "onBrowserAction": lambda action: emit({"type": "agent_browser_action", **action}),
+                            "onApprovalRequest": on_approval_request,
+                            "onBrowserAction": None if remote else lambda action: emit({"type": "agent_browser_action", **action}),
                             "onPlan": lambda plan: emit({"type": "plan", "plan": plan}),
                             "planMode": plan_mode,
                             "onResumeState": on_resume_state,
                             "onMetrics": on_metrics,
+                            "onUsage": on_usage,
                             "onSources": on_sources,
-                            "onModelInfo": lambda m, source: emit({"type": "model_info", "model": m, "source": source}),
+                            "onModelInfo": on_model_info,
                             "conversationId": active_conv_id,
+                            "engineConversationId": engine_conversation_id,
                             "resumeState": resume_state,
                             "temperature": temperature,
                             "top_p": top_p,
                             "max_tokens": max_tokens,
                             "toolPermission": tool_permission,
+                            "remoteKoding": remote,
                             "kodingActionSettings": body.get("kodingActionSettings"),
+                            "reasoning": reasoning,
                         }
                     )
 
-                    if state["full_response"] and active_conv_id and not signal.is_set():
-                        await add_message(
-                            active_conv_id,
-                            owner_id,
-                            make_message("assistant", state["full_response"], thinking=state["full_thinking"] or None, sources=state["sources"] or None),
-                        )
+                    if not signal.is_set():
+                        checkpoint_closed = True
+                        await save_reply()
+                        if last_usage is not None:
+                            final_usage = {**last_usage, "sessionPromptCache": session_cache} if session_cache else last_usage
+                            emit({"type": "engine_usage", "conversationId": active_conv_id, "usage": final_usage})
                     if active_conv_id and not signal.is_set():
                         final_state = (
                             {"history": [], "pendingPlan": last_agent_state.get("pendingPlan")}
                             if last_agent_state and last_agent_state.get("pendingPlan")
                             else None
                         )
-                        await update_conversation(active_conv_id, owner_id, {"agentState": final_state})
+                        await update_conversation(active_conv_id, owner_id, {"agentState": final_state}, touch=False)
                     emit({"type": "done", "stage": state["current_stage"]})
+                    if not signal.is_set():
+                        terminal = {"status": "completed"}
 
                     # Async memory extraction after response is complete
                     if state["full_response"] and last_message.get("role") == "user" and not signal.is_set():
@@ -421,30 +591,38 @@ async def chat_route(request: Request) -> Any:
                 except asyncio.CancelledError:
                     if signal.is_set():
                         log_info("[chat] Pipeline aborted (stop requested)")
-                        save_partial()
                     raise
                 except Exception as e:  # noqa: BLE001
                     if signal.is_set():
                         log_info("[chat] Pipeline aborted (stop requested)")
-                        save_partial()
                     else:
+                        checkpoint_closed = True
                         message = str(e) or "Unknown error"
+                        terminal = {"status": "failed", "error": message}
                         log_error("[chat] Pipeline error:", message)
                         is_cloud_error = looks_like_cloud_failure(message)
                         if is_cloud_error:
                             emit({"type": "stage", "stage": "cloud:unavailable"})
+                        await save_reply()
                         emit({"type": "error", "error": message})
                         if active_conv_id:
-                            await update_conversation(active_conv_id, owner_id, {"agentState": None})
+                            await update_conversation(active_conv_id, owner_id, {"agentState": None}, touch=False)
                 finally:
+                    if checkpoint_task:
+                        await checkpoint_task
+                    await save_reply(stopped=signal.is_set())
                     if journal_updates:
                         await asyncio.gather(*journal_updates, return_exceptions=True)
-                    if active_conv_id:
+                    if remote_id:
+                        remote_records[remote_id].update(**terminal, finishedAt=int(time.time() * 1000))
+                        await update_conversation(active_conv_id, owner_id, {"remoteRuns": remote_records})
+                    if active_runs.get(active_conv_id) is run:
                         active_runs.pop(active_conv_id, None)
-                    watcher.cancel()
-                    pinger.cancel()
                     queue.put_nowait(None)
 
+            if remote:
+                await run_pipeline_task()
+                return
             watcher = asyncio.create_task(watch_disconnect())
             pinger = asyncio.create_task(keepalive_pinger())
             worker = asyncio.create_task(run_pipeline_task())
@@ -467,6 +645,14 @@ async def chat_route(request: Request) -> Any:
                 watcher.cancel()
                 pinger.cancel()
 
+        if remote:
+            async def run_detached() -> None:
+                async for _ in stream_generator():
+                    pass
+
+            run["task"] = asyncio.create_task(run_detached())
+            return JSONResponse({"runId": remote_id, "conversationId": active_conv_id}, status_code=202)
+
         return StreamingResponse(
             stream_generator(),
             media_type="text/event-stream",
@@ -477,6 +663,8 @@ async def chat_route(request: Request) -> Any:
             },
         )
     except Exception as e:  # noqa: BLE001
+        if run and active_runs.get(conv_id) is run:
+            active_runs.pop(conv_id, None)
         log_error("[chat] Route error:", e)
         return JSONResponse({"error": str(e) or "Chat request failed"}, status_code=500)
 
@@ -497,7 +685,6 @@ async def stop(request: Request) -> dict:
         if run["ownerId"] != owner_id:
             return JSONResponse({"error": "Forbidden"}, status_code=403)
         run["signal"].set()
-        active_runs.pop(conversation_id, None)
         log_info(f"[chat] Run stopped via /stop (conversation {conversation_id})")
         return {"ok": True}
     except Exception as e:  # noqa: BLE001
@@ -560,9 +747,12 @@ async def approve(request: Request) -> dict:
         key = body.get("key")
         if not key or not isinstance(key, str):
             return JSONResponse({"error": "key is required"}, status_code=400)
-        ok = resolve_pending_approval(key, body.get("approved") is True)
-        if not ok:
+        owner = user_id_from_request(request)
+        run = next((run for run in active_runs.values()
+                    if run["ownerId"] == owner and (run["state"].get("approval") or {}).get("key") == key), None)
+        if run is None or not resolve_pending_approval(key, body.get("approved") is True):
             return JSONResponse({"error": "No pending approval for that key"}, status_code=404)
+        run["state"]["approval"] = None
         return {"success": True}
     except Exception as e:  # noqa: BLE001
         log_error("[chat] Approve route error:", e)

@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ConversationMode, Message } from '../types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ConversationMode, EngineUsage, LiveConversationRun, ReasoningSelection, Message } from '../types';
 import { api } from '../services/api';
+import { useLiveRunDuration } from './useLiveRunDuration';
+import { playKodingCompletionSound, prepareKodingCompletionSound } from '../utils/kodingCompletionSound';
 
 const SYSTEM_PROMPT_KEY = 'ai-chat:systemPrompt';
 
@@ -49,10 +51,13 @@ interface StreamHandlers {
 }
 
 interface LiveEntry {
-  /** 'new' until the backend assigns a conversation id, then the id itself. */
+  /** Scoped to the account, even before the backend assigns a conversation id. */
   key: string;
   conversationId: string | undefined;
   messages: Message[];
+  serverMessages: Message[];
+  serverRevision: number;
+  reconciling: boolean;
   isStreaming: boolean;
   error: string | null;
   currentStage: string;
@@ -67,6 +72,7 @@ interface LiveEntry {
   thinkingBuffer: string;
   /** Live tokens/s estimate while streaming (chars/4 ÷ elapsed seconds) */
   liveTps: number | null;
+  liveEngineUsage?: EngineUsage;
   /** Exact tokens/s from Ollama's final stats, applied to the message on done */
   finalTps: number | null;
   finalEvalCount: number | null;
@@ -83,9 +89,24 @@ interface LiveEntry {
 }
 
 const liveStore = new Map<string, LiveEntry>();
+const conversationKey = (userId: string, id: string) => JSON.stringify([userId, id]);
 
 function notify(entry: LiveEntry) {
   for (const listener of entry.listeners) listener();
+}
+
+function reconcileMessages(entry: LiveEntry, messages: Message[], revision: number, force = false) {
+  if (revision < entry.serverRevision || (!force && revision === entry.serverRevision)) return;
+  entry.serverRevision = revision;
+  entry.serverMessages = messages;
+  entry.messages = messages.map((message, index) => {
+    const local = entry.messages[index];
+    if (message.role === 'assistant' && local?.role === 'assistant' && local.content === message.content) {
+      return { ...local, ...message, timeline: local.timeline ?? message.timeline };
+    }
+    return message;
+  });
+  notify(entry);
 }
 
 function getOrCreateLiveEntry(
@@ -109,6 +130,9 @@ function getOrCreateLiveEntry(
     // brand-new conversation each time.
     conversationId: initialConversationId,
     messages: [...initialMessages],
+    serverMessages: initialMessages,
+    serverRevision: -1,
+    reconciling: false,
     isStreaming: false,
     error: null,
     currentStage: '',
@@ -143,8 +167,8 @@ function migrateLiveEntry(fromKey: string, toKey: string): void {
 }
 
 /** Drop a conversation's cached stream state (used when it is deleted). */
-export function discardLiveConversation(id: string): void {
-  liveStore.delete(id);
+export function discardLiveConversation(userId: string, id: string): void {
+  liveStore.delete(conversationKey(userId, id));
 }
 
 // One shared timer drives every live duration counter, so it keeps counting
@@ -196,11 +220,9 @@ function ensureLiveTimer() {
 // ─── Hook ────────────────────────────────────────────────────────────────────
 export function useChat(
   model: string,
+  userId: string,
   initialMessages: Message[],
   initialConversationId?: string,
-  // Kept for signature compatibility — the actual thinking mode is read from
-  // localStorage by api.streamChat, so this param is intentionally unused.
-  thinkingEnabled = false,
   mode: ConversationMode = 'chat',
   workspacePath?: string,
   onConversationUpdate?: (id: string, updates: Partial<{ title: string }>) => void,
@@ -215,9 +237,12 @@ export function useChat(
   onPlan?: (plan: string) => void,
   planMode?: 'off' | 'on' | 'auto',
   toolPermission?: 'auto' | 'read-only' | 'ask-each' | 'suggest' | 'auto-edit',
-  pluginModeId?: string
+  pluginModeId?: string,
+  reasoning?: ReasoningSelection,
+  isKasalix = false,
+  sync?: { revision?: number; liveRun?: LiveConversationRun | null },
 ) {
-  const key = initialConversationId ?? (pluginModeId ? `new:${pluginModeId}` : 'new');
+  const key = conversationKey(userId, initialConversationId ?? (pluginModeId ? `new:${pluginModeId}` : 'new'));
   ensureLiveTimer();
 
   const makeHandlers = (): StreamHandlers => ({
@@ -254,17 +279,37 @@ export function useChat(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  const startStream = useCallback(async (pluginItemId?: string): Promise<string | undefined> => {
+  const revision = sync?.revision;
+  const liveRun = sync?.liveRun;
+  const canReconcile = !entryRef.current.isStreaming && !entryRef.current.reconciling;
+  useEffect(() => {
+    const entry = entryRef.current!;
+    if (initialConversationId && revision !== undefined && canReconcile) {
+      reconcileMessages(entry, initialMessages, revision);
+    }
+  }, [initialConversationId, initialMessages, revision, canReconcile]);
+
+  const startStream = useCallback(async (pluginItemId?: string, replaceFrom?: number): Promise<string | undefined> => {
+    if (mode === 'agent') prepareKodingCompletionSound();
     // Guaranteed non-null: the render body above assigns it before any
     // callback can run.
     const e = entryRef.current!;
     const controller = new AbortController();
     e.abort = controller;
+    e.reconciling = true;
+    e.liveEngineUsage = undefined;
     const currentConvId = e.conversationId;
+    const turn = currentConvId ? {
+      messageCount: e.serverMessages.length,
+      lastTimestamp: e.serverMessages.at(-1)?.timestamp ?? null,
+      replaceFrom,
+    } : undefined;
+    let usage: EngineUsage | undefined;
 
     // Build messages to send — prepend system prompt if set
     const messagesToSend = (() => {
-      const msgs = e.messages.slice(0, -1).filter((m) => m.role !== 'activity');
+      const msgs = e.messages.slice(0, -1).filter((m) => m.role !== 'activity')
+        .map(({ role, content }) => ({ role, content }));
       const sp = loadSystemPrompt();
       if (!sp) return msgs;
       // Check if a system message with this exact content is already present
@@ -290,7 +335,7 @@ export function useChat(
           // Finish the current thinking event before adding the status.
           if (e.thinkingBuffer.trim()) {
             const last = timeline[timeline.length - 1];
-            if (last && last.type === 'thinking' && (last as any).live) {
+            if (last?.type === 'thinking' && last.live) {
               timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer };
             } else {
               timeline.push({ type: 'thinking', content: e.thinkingBuffer });
@@ -332,7 +377,7 @@ export function useChat(
             // thinking event. Previously thinking only appeared AFTER the next
             // tool call — the user stared at nothing during long model rounds.
             e.thinkingBuffer += chunk;
-            if (e.thinkingBuffer.length >= 24) {
+            if (e.thinkingBuffer.trim()) {
               const msgs = e.messages;
               let assistantIdx = -1;
               for (let i = msgs.length - 1; i >= 0; i--) {
@@ -342,10 +387,10 @@ export function useChat(
                 const msg = msgs[assistantIdx];
                 const timeline = [...(msg.timeline || [])];
                 const last = timeline[timeline.length - 1];
-                if (last && last.type === 'thinking' && (last as any).live) {
-                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer, live: true } as any;
+                if (last?.type === 'thinking' && last.live) {
+                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer, live: true };
                 } else {
-                  timeline.push({ type: 'thinking', content: e.thinkingBuffer, live: true } as any);
+                  timeline.push({ type: 'thinking', content: e.thinkingBuffer, live: true });
                 }
                 e.messages = msgs.map((m, i) => i === assistantIdx ? { ...m, timeline } : m);
               }
@@ -357,7 +402,7 @@ export function useChat(
           onConversationId: (id) => {
             const firstAssignment = !e.conversationId;
             e.conversationId = id;
-            if (e.key === 'new' || e.key.startsWith('new:')) migrateLiveEntry(e.key, id);
+            if (firstAssignment) migrateLiveEntry(e.key, conversationKey(userId, id));
             notify(e);
             // Only surface new conversations (regenerates/follow-ups reuse the
             // same id and are already registered).
@@ -420,6 +465,12 @@ export function useChat(
             }
             notify(e);
           },
+          onEngineUsage: (id, received, final) => {
+            if (id !== e.conversationId || e.abort !== controller) return;
+            if (final) usage = received;
+            e.liveEngineUsage = received;
+            notify(e);
+          },
           onModelInfo: (model, source) => {
             const msgs = e.messages;
             let assistantIdx = -1;
@@ -449,7 +500,8 @@ export function useChat(
               notify(e);
             }
           },
-          onDone: async () => {
+          onDone: async (receivedDone) => {
+            const shouldPlaySound = mode === 'agent' && receivedDone && e.abort === controller && !controller.signal.aborted;
             // Flush any remaining thinking buffer to the timeline (finalize the
             // live event in place if present — no duplicate row)
             if (e.thinkingBuffer.trim()) {
@@ -462,8 +514,8 @@ export function useChat(
                 const msg = msgs[assistantIdx];
                 const timeline = [...(msg.timeline || [])];
                 const last = timeline[timeline.length - 1];
-                if (last && last.type === 'thinking' && (last as any).live) {
-                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer } as any;
+                if (last?.type === 'thinking' && last.live) {
+                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer };
                 } else {
                   timeline.push({ type: 'thinking' as const, content: e.thinkingBuffer });
                 }
@@ -489,8 +541,9 @@ export function useChat(
               if (e.messages[i].role === 'assistant') { durationIdx = i; break; }
             }
             if (durationIdx >= 0) {
+              if (shouldPlaySound && e.messages[durationIdx].content.trim()) playKodingCompletionSound();
               e.messages = e.messages.map((m, i) =>
-                i === durationIdx ? { ...m, durationMs: duration } : m
+                i === durationIdx ? { ...m, durationMs: duration, engineUsage: usage } : m
               );
               notify(e);
             }
@@ -545,8 +598,8 @@ export function useChat(
               // If the live event exists, finalize it in place (no duplicate row).
               if (e.thinkingBuffer.trim()) {
                 const last = timeline[timeline.length - 1];
-                if (last && last.type === 'thinking' && (last as any).live) {
-                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer } as any;
+                if (last?.type === 'thinking' && last.live) {
+                  timeline[timeline.length - 1] = { type: 'thinking', content: e.thinkingBuffer };
                 } else {
                   timeline.push({ type: 'thinking', content: e.thinkingBuffer });
                 }
@@ -631,13 +684,15 @@ export function useChat(
         workspacePath,
         settings.temperature,
         settings.top_p,
-        settings.max_tokens,
+        isKasalix ? undefined : settings.max_tokens,
         planningEnabled,
         autoApply,
         planMode,
         toolPermission,
         pluginModeId,
-        pluginItemId
+        pluginItemId,
+        reasoning,
+        turn,
       );
       return e.conversationId;
     } catch (err) {
@@ -648,13 +703,31 @@ export function useChat(
       e.abort = null;
       e.liveTps = null;
       notify(e);
+    } finally {
+      if (e.conversationId && !controller.signal.aborted) {
+        try {
+          const saved = await api.getConversation(e.conversationId, AbortSignal.timeout(6000));
+          reconcileMessages(e, saved.messages, saved.updatedAt, true);
+        } catch { /* The conversation sync will retry after the server is reachable. */ }
+      }
+      e.reconciling = false;
+      notify(e);
     }
-  }, [model, mode, workspacePath, planningEnabled, autoApply, planMode, toolPermission, pluginModeId]);
+  }, [model, userId, mode, workspacePath, planningEnabled, autoApply, planMode, toolPermission, pluginModeId, reasoning, isKasalix]);
+
+  const entry = entryRef.current!;
+  const externalRun = !entry.reconciling && !entry.isStreaming && liveRun
+    && liveRun.userTimestamp === entry.serverMessages.at(-1)?.timestamp ? liveRun : null;
+  const externalDuration = useLiveRunDuration(externalRun);
+  const visibleMessages = useMemo<Message[]>(() => externalRun ? [...entry.messages, {
+    role: 'assistant', content: externalRun.content, thinking: externalRun.thinking, timeline: externalRun.timeline,
+    thinkingActive: externalRun.thinkingActive,
+  }] : entry.messages, [entry.messages, externalRun]);
 
   const sendMessage = useCallback(
     async (content: string, pluginItemId?: string): Promise<string | undefined> => {
       const e = entryRef.current!;
-      if (!content.trim() || e.isStreaming) return;
+      if (!content.trim() || e.isStreaming || e.reconciling || externalRun) return;
 
       const userMessage: Message = { role: 'user', content: content.trim(), timestamp: Date.now() };
       const assistantMessage: Message = { role: 'assistant', content: '', timestamp: Date.now() };
@@ -677,13 +750,13 @@ export function useChat(
 
       return startStream(pluginItemId);
     },
-    [startStream]
+    [startStream, externalRun]
   );
 
   const regenerate = useCallback(
     async (): Promise<string | undefined> => {
       const e = entryRef.current!;
-      if (e.isStreaming) return;
+      if (e.isStreaming || e.reconciling || externalRun) return;
 
       const msgs = e.messages;
       let lastUserIdx = -1;
@@ -713,15 +786,15 @@ export function useChat(
       // and carries across messages for a better live estimate.
       notify(e);
 
-      return startStream();
+      return startStream(undefined, lastUserIdx);
     },
-    [startStream]
+    [startStream, externalRun]
   );
 
   const editMessage = useCallback(
     async (index: number, newContent: string): Promise<string | undefined> => {
       const e = entryRef.current!;
-      if (!newContent.trim() || e.isStreaming) return;
+      if (!newContent.trim() || e.isStreaming || e.reconciling || externalRun) return;
 
       e.messages = e.messages.slice(0, index);
       const editedMessage: Message = { role: 'user', content: newContent.trim(), timestamp: Date.now() };
@@ -741,15 +814,15 @@ export function useChat(
       // charsPerToken persists — it's calibrated from Ollama's exact counts
       // and carries across messages for a better live estimate.
       notify(e);
-      return startStream();
+      return startStream(undefined, index);
     },
-    [startStream]
+    [startStream, externalRun]
   );
 
   const deleteMessage = useCallback(
     async (index: number): Promise<void> => {
       const e = entryRef.current!;
-      if (e.isStreaming) return;
+      if (e.isStreaming || e.reconciling || externalRun) return;
       if (!e.conversationId) {
         // Not saved yet — just remove locally
         e.messages = e.messages.filter((_, i) => i !== index);
@@ -758,13 +831,12 @@ export function useChat(
       }
       try {
         const updated = await api.deleteConversationMessage(e.conversationId, index);
-        e.messages = updated.messages;
-        notify(e);
+        reconcileMessages(e, updated.messages, updated.updatedAt);
       } catch (err) {
         console.error('[useChat] Failed to delete message:', err);
       }
     },
-    []
+    [externalRun]
   );
 
   const stopGeneration = useCallback(() => {
@@ -782,6 +854,15 @@ export function useChat(
   }, []);
 
   const e = entryRef.current!;
+  let engineUsage = e.liveEngineUsage;
+  if (!e.isStreaming) {
+    engineUsage = undefined;
+    for (let i = e.messages.length - 1; i >= 0; i--) {
+      if (e.messages[i].role !== 'assistant') continue;
+      engineUsage = e.messages[i].engineUsage;
+      break;
+    }
+  }
   const addActivity = useCallback((activity: { tool: string; args: Record<string, unknown> }) => {
     const e = entryRef.current!;
     const argPreview = typeof activity.args?.path === 'string'
@@ -804,8 +885,9 @@ export function useChat(
   }, []);
 
   return {
-    messages: e.messages,
-    isStreaming: e.isStreaming,
+    messages: visibleMessages,
+    isStreaming: e.isStreaming || !!externalRun,
+    isSettling: e.reconciling && !e.isStreaming,
     error: e.error,
     sendMessage,
     regenerate,
@@ -814,10 +896,11 @@ export function useChat(
     stopGeneration,
     addActivity,
     conversationId: e.conversationId,
-    currentStage: e.currentStage,
+    currentStage: externalRun?.stage || e.currentStage,
     stageHistory: e.stageHistory,
-    liveDuration: e.liveDuration,
+    liveDuration: externalDuration ?? e.liveDuration,
     liveTps: e.liveTps,
+    engineUsage: externalRun ? externalRun.engineUsage : engineUsage,
     currentPlan: e.currentPlan,
   };
 }

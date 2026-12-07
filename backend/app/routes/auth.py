@@ -13,8 +13,9 @@ from ..auth import (
     register_user,
     validate_session,
 )
-from ..deps import admin_authenticated
+from ..deps import admin_authenticated, user_id_from_request
 from ..logger import error as log_error, info as log_info
+from ..reasoning_preferences import save_reasoning_preference
 
 router = APIRouter()
 
@@ -115,3 +116,17 @@ async def list_users(request: Request) -> dict:
     except Exception as e:  # noqa: BLE001
         log_error("[auth] List users error:", e)
         return JSONResponse({"error": "Failed to list users"}, status_code=500)
+
+
+@router.put("/reasoning")
+async def update_reasoning(request: Request):
+    from .chat import read_json_object
+
+    body = await read_json_object(request)
+    model = body.get("model") if body else None
+    value = body.get("value") if body else None
+    if not isinstance(model, str) or not model.strip() or len(model) > 1024:
+        return JSONResponse({"error": "A valid model is required"}, status_code=400)
+    if not isinstance(value, bool) and (not isinstance(value, str) or not value.strip() or len(value) > 128):
+        return JSONResponse({"error": "A valid reasoning level is required"}, status_code=400)
+    return save_reasoning_preference(user_id_from_request(request), model, value, body.get("onlyIfMissing") is True)

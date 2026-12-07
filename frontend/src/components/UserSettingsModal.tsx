@@ -9,6 +9,7 @@ import {
 import type { UserProfile, MemoryData } from '../types';
 import { useToast } from '../hooks/useToast';
 import { api, getSavedServerUrl, type ToolCallingTest } from '../services/api';
+import { loadKodingActionSettings, saveKodingActionSettings, type KodingActionSettings } from '../utils/kodingActionSettings';
 
 const AUTO_UPDATE_KEY = 'ai-chat:autoUpdate';
 
@@ -30,15 +31,13 @@ const COLORS = [
 ];
 
 interface Props {
+ isKasalix: boolean;
  open: boolean;
+ initialSection: Section;
  onClose: () => void;
  profile: UserProfile;
  onUpdate: (updates: Partial<UserProfile>) => UserProfile;
  onSwitch: () => void;
- thinkingEnabled: boolean;
- onToggleThinking: () => void;
- /** False when the chat model can't do thinking — hides the toggle entirely */
- thinkingSupported?: boolean;
  theme: 'light' | 'dark';
  onToggleTheme: () => void;
  memoryEnabled: boolean;
@@ -71,8 +70,7 @@ const TABS: TabDef[] = [
 ];
 
 export function UserSettingsModal({
- open, onClose, profile, onUpdate, onSwitch,
- thinkingEnabled, onToggleThinking, thinkingSupported,
+ isKasalix, open, initialSection, onClose, profile, onUpdate, onSwitch,
  theme, onToggleTheme,
  memoryEnabled, memoryCategories,
  onToggleMemory,
@@ -83,6 +81,12 @@ export function UserSettingsModal({
 }: Props) {
  const [activeTab, setActiveTab] = useState<TabId>('profile');
  const [section, setSection] = useState<Section>('core');
+ const [actionSettings, setActionSettings] = useState(loadKodingActionSettings);
+ const changeActionSetting = (key: keyof KodingActionSettings, value: string) => {
+ const settings = { ...loadKodingActionSettings(), [key]: value === '' ? undefined : Number(value) };
+ saveKodingActionSettings(settings);
+ setActionSettings(settings);
+ };
  const [name, setName] = useState(profile.name);
  const [selectedColor, setSelectedColor] = useState(profile.color);
  const [copied, setCopied] = useState(false);
@@ -191,7 +195,7 @@ export function UserSettingsModal({
  setIsEditing(false);
  setSaved(false);
  setActiveTab('profile');
- setSection('core');
+ setSection(initialSection);
  // Refresh memory data from backend when modal opens
  onRefreshMemory?.();
  // Fetch app version from Electron main process
@@ -205,7 +209,7 @@ export function UserSettingsModal({
  })();
  }
  }
- }, [open, profile, onRefreshMemory]);
+ }, [open, initialSection, profile, onRefreshMemory]);
 
  useEffect(() => {
  if (!open) return;
@@ -582,54 +586,6 @@ export function UserSettingsModal({
  </div>
  )}
 
- {/* Thinking mode — always visible; grayed out when model lacks support */}
- <div className={`space-y-3 ${thinkingSupported === false ? 'opacity-50' : ''}`}>
- <label className="flex items-center gap-2 text-sm font-medium text-gray-300">
- <Brain size={16} className="text-[#7b9fc6]"/>
- Thinking Mode
- {thinkingSupported === false && <span className="text-[10px] text-gray-600 ml-1">(not supported by model)</span>}
- </label>
- <div
- className={`flex items-center justify-between px-4 py-3 rounded-xl transition-all duration-200 ${
- thinkingSupported === false
- ? 'bg-gray-800/30 border border-gray-900 cursor-not-allowed'
- : thinkingEnabled
- ? 'bg-purple-900/20 border border-purple-800/40 cursor-pointer'
- : 'bg-gray-800/50 border border-gray-800 hover:bg-gray-800 cursor-pointer'
- }`}
- onClick={thinkingSupported !== false ? onToggleThinking : undefined}
- >
- <div className="flex items-center gap-3">
- <div className={`p-1.5 rounded-lg ${thinkingEnabled ? 'bg-purple-700/30' : 'bg-gray-700/50'}`}>
- <Brain size={18} className={thinkingEnabled ? 'text-[#7b9fc6]' : 'text-gray-400'} />
- </div>
- <div>
- <p className="text-sm font-medium text-white">
- {thinkingEnabled ? 'Auto' : 'Off'}
- </p>
- <p className="text-xs text-gray-500 mt-0.5">
- {thinkingSupported === false
- ? 'This model does not support thinking mode'
- : thinkingEnabled
- ? 'Automatically thinks only when a question needs reasoning — math, logic, analysis'
- : 'Never thinks — always fast, direct answers'}
- </p>
- </div>
- </div>
- <div
- className={`relative w-11 h-6 rounded-full transition-colors duration-200 ${
- thinkingEnabled ? 'bg-purple-600' : 'bg-gray-700'
- }`}
- >
- <div
- className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform duration-200 ${
- thinkingEnabled ? 'translate-x-5' : 'translate-x-0'
- }`}
- />
- </div>
- </div>
- </div>
-
  {/* Auto-title toggle */}
  <div className="space-y-3">
  <label className="flex items-center gap-2 text-sm font-medium text-gray-300">
@@ -784,7 +740,7 @@ export function UserSettingsModal({
  </div>
  </div>
 
- {/* Max Tokens */}
+ {!isKasalix && (
  <div className="space-y-2">
  <div className="flex items-center justify-between">
  <label className="flex items-center gap-2 text-sm font-medium text-gray-300">
@@ -811,6 +767,7 @@ export function UserSettingsModal({
  <span>8192</span>
  </div>
  </div>
+ )}
  </div>
  )}
  </div>
@@ -1254,6 +1211,37 @@ export function UserSettingsModal({
  <p className="text-xs text-gray-500 mt-0.5">AI coding agent — auto-apply is always on</p>
  </div>
  </div>
+
+ <section id="koding-advanced-settings" className="rounded-xl border border-gray-800 bg-gray-800/30 px-4 py-3" aria-labelledby="koding-advanced-title">
+ <h3 id="koding-advanced-title" className="text-sm font-medium text-gray-200">Advanced</h3>
+ <div className="mt-3 grid gap-3 sm:grid-cols-2">
+ <label className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-gray-200">
+ Model idle timeout
+ <select
+ value={actionSettings.modelIdleTimeoutSeconds ?? ''}
+ onChange={(event) => changeActionSetting('modelIdleTimeoutSeconds', event.target.value)}
+ className="min-w-0 rounded border border-gray-700 bg-gray-900 p-1.5 text-xs text-gray-200"
+ >
+ <option value="">Workspace default</option>
+ <option value="0">Off</option>
+ {[1, 3, 5, 10, 15, 30].map(minutes => <option key={minutes} value={minutes * 60}>{minutes} {minutes === 1 ? 'minute' : 'minutes'}</option>)}
+ </select>
+ </label>
+ <label className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-gray-200">
+ Action retries
+ <select
+ value={actionSettings.actionRetryLimit ?? ''}
+ onChange={(event) => changeActionSetting('actionRetryLimit', event.target.value)}
+ className="min-w-0 rounded border border-gray-700 bg-gray-900 p-1.5 text-xs text-gray-200"
+ >
+ <option value="">Workspace default</option>
+ {[0, 1, 2, 3, 4].map(retries => <option key={retries} value={retries}>{retries}</option>)}
+ </select>
+ </label>
+ </div>
+ <p className="mt-2 text-xs text-gray-400">The timer resets as the model streams. Changes apply to the next run.</p>
+ <p className="mt-1 text-xs text-gray-400">Defaults are 3 minutes and 2 retries unless the workspace sets its own.</p>
+ </section>
 
  {/* Rules / memory note */}
  <div className="px-4 py-3 bg-gray-800/30 border border-gray-800 rounded-xl">

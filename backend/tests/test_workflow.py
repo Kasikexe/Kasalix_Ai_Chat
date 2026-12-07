@@ -20,6 +20,10 @@ import asyncio
 import json
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from threading import Event
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
@@ -253,7 +257,7 @@ def _make_fake_model(responses: list[str], calls: list[int] | None = None):
     return original, counter
 
 
-def _run_loop(workspace: str, responses: list[str]) -> tuple[str, int]:
+def _run_loop(workspace: str, responses: list[str], **options) -> tuple[str, int]:
     import app.agent as agent
 
     calls: list[int] = []
@@ -267,6 +271,7 @@ def _run_loop(workspace: str, responses: list[str]) -> tuple[str, int]:
                     "autoApply": True,
                     "messages": [{"role": "user", "content": "do the task"}],
                     "callbacks": {"onChunk": lambda *_: None},
+                    **options,
                 }
             )
         )
@@ -326,8 +331,366 @@ def test_agent_status_is_streamed_separately_from_answer(client, auth, tmp_path,
     assert "".join(event["content"] for event in events if event.get("type") == "chunk") == "Finished."
 
 
+def test_engine_usage_is_scoped_and_saved_with_the_completed_reply(client, auth, monkeypatch):
+    import app.routes.chat as chat_route
+
+    observed = []
+    usage = {"contextUsage": {"usedTokens": 5, "limitTokens": 4096, "promptTokens": 4, "generatedTokens": 1},
+             "promptCache": {"cachedTokens": 3, "uncachedTokens": 1, "hitRate": 0.75}}
+    large_usage = {"contextUsage": {"usedTokens": 997, "limitTokens": 4096, "promptTokens": 996, "generatedTokens": 1},
+                   "promptCache": {"cachedTokens": 96, "uncachedTokens": 900, "hitRate": 96 / 996}}
+    progress = {**large_usage, "contextUsage": {**large_usage["contextUsage"], "usedTokens": 996, "generatedTokens": 0}}
+    first_total = {"cachedTokens": 99, "uncachedTokens": 901, "hitRate": 0.099}
+    follow_up_total = {"cachedTokens": 102, "uncachedTokens": 902, "hitRate": 102 / 1004}
+
+    async def fake_pipeline(opts):
+        observed.append(opts["engineConversationId"])
+        content = opts["messages"][-1]["content"]
+        if content != "No usage":
+            opts["onUsage"](usage)
+        if content == "First turn":
+            opts["onStage"]("tool:executing")
+            opts["onUsage"](None)
+            opts["onUsage"](progress, False)
+            opts["onUsage"](progress, False)
+            opts["onUsage"](large_usage)
+        opts["onChunk"]("Reply.")
+        return "Reply."
+
+    monkeypatch.setattr(chat_route, "run_pipeline", fake_pipeline)
+    token, _ = auth
+    headers = {"Authorization": f"Bearer {token}"}
+
+    def send(user_headers, content, conversation_id=None):
+        response = client.post("/api/chat", headers=user_headers, json={
+            "model": "fake", "messages": [{"role": "user", "content": content}], "conversationId": conversation_id,
+        })
+        assert response.status_code == 200
+        return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+    events = send(headers, "First turn")
+    conversation_id = events[0]["conversationId"]
+    assert events[1:4] == [{"type": "engine_usage_progress", "conversationId": conversation_id,
+                            "usage": {**usage, "sessionPromptCache": usage["promptCache"]}},
+                          {"type": "stage", "stage": "tool:executing"},
+                          {"type": "engine_usage_progress", "conversationId": conversation_id,
+                           "usage": {**progress, "sessionPromptCache": usage["promptCache"]}}]
+    assert events[-2:] == [{"type": "engine_usage", "conversationId": conversation_id,
+                            "usage": {**large_usage, "sessionPromptCache": first_total}},
+                          {"type": "done", "stage": "tool:executing"}]
+    assert not any(event["type"] == "engine_usage" for event in send(headers, "No usage", conversation_id))
+    changed = client.put(f"/api/conversations/{conversation_id}", headers=headers, json={"sessionPromptCache": {}})
+    assert changed.json()["conversation"]["sessionPromptCache"] == first_total
+    follow_up = send(headers, "Follow-up", conversation_id)
+    assert follow_up[-2]["usage"]["sessionPromptCache"] == follow_up_total
+    other = client.post("/api/auth/register", json={"username": "cache-user", "password": "secret123"}).json()
+    other_headers = {"Authorization": f"Bearer {other['token']}"}
+    assert client.get(f"/api/conversations/{conversation_id}", headers=other_headers).status_code == 404
+    separate = send(other_headers, "Different account")
+    assert separate[-2]["usage"]["sessionPromptCache"] == usage["promptCache"]
+    assert observed[0] == observed[1] == observed[2] and observed[0] != observed[3]
+    assert all(len(key) == 64 and key != conversation_id for key in observed)
+    saved = client.get(f"/api/conversations/{conversation_id}", headers=headers).json()["conversation"]
+    assert saved["sessionPromptCache"] == follow_up_total
+    assert [message.get("engineUsage") for message in saved["messages"] if message["role"] == "assistant"] == [large_usage, None, usage]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "stopped", "failed"])
+def test_remote_koding_runs_after_http_response_and_persists_status(client, auth, tmp_path, monkeypatch, outcome):
+    import app.routes.chat as chat_route
+
+    ready = Event()
+    release = Event()
+    cache = {"cachedTokens": 18, "uncachedTokens": 2, "hitRate": 0.9}
+
+    async def remote_pipeline(opts):
+        assert opts["workspacePath"] == str(tmp_path)
+        assert opts["mode"] == "agent" and opts["autoApply"] and opts["toolPermission"] == "auto"
+        assert opts["remoteKoding"] and opts["onBrowserAction"] is None
+        assert opts["messages"][-1] == {"role": "user", "content": "Make the change."}
+        opts["onStage"]("agent:working")
+        opts["onUsage"]({"contextUsage": {"usedTokens": 40, "limitTokens": 4096, "promptTokens": 20, "generatedTokens": 20},
+                         "promptCache": cache}, True)
+        opts["onAgentTool"]({"tool": "read_file", "args": {"path": "remote.txt"}})
+        opts["onToolResult"]({"tool": "read_file", "ok": False, "output": "private tool output"})
+        opts["onAgentTool"]({"tool": "edit_file", "args": {"path": "remote.txt", "new_string": "private edit"}})
+        opts["onThinking"]("I will check the file")
+        ready.set()
+        assert await asyncio.to_thread(release.wait, 6)
+        if opts["signal"].is_set():
+            return "Stopped"
+        if outcome == "failed":
+            raise RuntimeError("The model disconnected.")
+        (tmp_path / "remote.txt").write_text("Edited on the server", encoding="utf-8")
+        opts["onToolResult"]({"tool": "edit_file", "ok": True, "output": "private diff"})
+        opts["onChunk"]("Saved the file.")
+        return "Saved the file."
+
+    monkeypatch.setattr(chat_route, "run_pipeline", remote_pipeline)
+    headers = {"Authorization": f"Bearer {auth[0]}"}
+    created = client.post("/api/conversations", headers=headers, json={
+        "model": "fake", "mode": "agent", "workspacePath": str(tmp_path),
+    }).json()["conversation"]
+    conversation_id = created["id"]
+    run_id = "a" * 32
+    body = {"conversationId": conversation_id, "runId": run_id, "content": "Make the change.", "workspacePath": "untrusted"}
+    status_url = f"/api/chat/remote-koding/{conversation_id}/{run_id}"
+    try:
+        response = client.post("/api/chat/remote-koding", headers=headers, json=body)
+        assert response.status_code == 202
+        assert ready.wait(2)
+        assert client.get(status_url).status_code == 401
+        assert client.get(status_url, headers=headers).json()["stage"] == "agent:working"
+        assert client.get(f"{status_url}?summary=true", headers=headers).json() == {"id": run_id, "status": "running"}
+        synced = client.post("/api/conversations/sync", headers=headers, json={
+            "known": {conversation_id: created["updatedAt"]}, "conversationId": conversation_id,
+        }).json()
+        conversation = next(conv for conv in synced["conversations"] if conv["id"] == conversation_id)
+        assert [msg["content"] for msg in conversation["messages"]] == ["Make the change."]
+        assert synced["liveRun"]["timeline"] == [
+            {"type": "tool", "tool": "read_file", "args": "remote.txt", "status": "error"},
+            {"type": "tool", "tool": "edit_file", "args": "remote.txt", "status": "running"},
+        ]
+        assert synced["liveRun"]["thinking"] == "I will check the file"
+        assert synced["liveRun"]["thinkingActive"] is True
+        assert synced["liveRun"]["engineUsage"]["sessionPromptCache"] == cache
+        assert client.post("/api/chat/remote-koding", headers=headers, json=body).status_code == 202
+        assert client.post("/api/chat/remote-koding", headers=headers, json={**body, "runId": "b" * 32}).status_code == 409
+        if outcome == "stopped":
+            assert client.post("/api/chat/stop", headers=headers, json={"conversationId": conversation_id}).json()["ok"]
+    finally:
+        release.set()
+
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        status = client.get(status_url, headers=headers).json()
+        if status["status"] != "running":
+            break
+        sleep(0.03)
+    assert status["status"] == outcome
+    assert (tmp_path / "remote.txt").exists() == (outcome == "completed")
+    saved = client.get(f"/api/conversations/{conversation_id}", headers=headers).json()["conversation"]
+    assert saved["sessionPromptCache"] == cache
+    messages = saved["messages"]
+    assert [message["content"] for message in messages] == ["Make the change.", "Saved the file." if outcome == "completed" else ""]
+    assert messages[-1]["timeline"] == [
+        {"type": "tool", "tool": "read_file", "args": "remote.txt", "status": "error"},
+        {"type": "tool", "tool": "edit_file", "args": "remote.txt", "status": "done" if outcome == "completed" else "error"},
+    ]
+    assert client.post("/api/chat/remote-koding", headers=headers, json=body).status_code == 202
+
+
+def test_remote_koding_rejects_sessions_owned_by_another_user(client, auth, tmp_path):
+    other = client.post("/api/auth/register", json={"username": "remote-project-owner", "password": "secret123"}).json()
+    owned = client.post("/api/conversations", headers={"Authorization": f"Bearer {other['token']}"}, json={
+        "mode": "agent", "model": "fake", "workspacePath": str(tmp_path),
+    }).json()["conversation"]
+    headers = {"Authorization": f"Bearer {auth[0]}"}
+    run_id = "c" * 32
+    assert client.post("/api/chat/remote-koding", headers=headers, json={
+        "conversationId": owned["id"], "runId": run_id, "content": "Make a change.",
+    }).status_code == 404
+    assert client.get(f"/api/chat/remote-koding/{owned['id']}/{run_id}", headers=headers).status_code == 404
+    sync_body = {"conversationId": owned["id"], "known": {}}
+    assert client.post("/api/conversations/sync", json=sync_body).status_code == 401
+    sync = client.post("/api/conversations/sync", headers=headers, json=sync_body).json()
+    assert sync["liveRun"] is None and all(conv["id"] != owned["id"] for conv in sync["conversations"])
+
+
+def test_remote_koding_can_plan_then_wait_for_owner_approval(client, auth, tmp_path, monkeypatch):
+    from app.agent import wait_for_approval
+    import app.routes.chat as chat_route
+
+    waiting = Event()
+    observed = {}
+
+    async def pipeline(opts):
+        if opts["planningEnabled"]:
+            assert opts["planMode"] == "on"
+            opts["onResumeState"]({"history": [{"role": "user", "content": "Plan changes"}], "pendingPlan": "Update content"})
+            opts["onChunk"]("Here is the plan.")
+            return
+        observed["permission"] = opts["toolPermission"]
+        observed["plan"] = opts["resumeState"]
+        opts["onApprovalRequest"]("test-mobile-approval", "edit_file", {"path": "app.js"})
+        opts["onStage"]("agent:waiting")
+        waiting.set()
+        observed["approved"] = await wait_for_approval("test-mobile-approval", opts["signal"])
+        opts["onChunk"]("Finished.")
+
+    monkeypatch.setattr(chat_route, "run_pipeline", pipeline)
+    owner = {"Authorization": f"Bearer {auth[0]}"}
+    another = client.post("/api/auth/register", json={"username": "other-mobile-reviewer", "password": "secret123"}).json()
+    stranger = {"Authorization": f"Bearer {another['token']}"}
+    cid = client.post("/api/conversations", headers=owner, json={
+        "mode": "agent", "model": "fake", "workspacePath": str(tmp_path),
+    }).json()["conversation"]["id"]
+
+    def wait_for_completion(run_id):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            status = client.get(f"/api/chat/remote-koding/{cid}/{run_id}?summary=true", headers=owner).json()
+            if status["status"] != "running":
+                assert status["status"] == "completed"
+                return
+            sleep(0.03)
+        pytest.fail("The remote run did not finish")
+
+    plan_id, work_id = "1" * 32, "2" * 32
+    assert client.post("/api/chat/remote-koding", headers=owner, json={
+        "conversationId": cid, "runId": plan_id, "content": "Plan changes", "planMode": "on", "toolPermission": "read-only",
+    }).status_code == 202
+    wait_for_completion(plan_id)
+    sync_body = {"conversationId": cid, "known": {}}
+    sync = client.post("/api/conversations/sync", headers=owner, json=sync_body).json()
+    assert next(conv for conv in sync["conversations"] if conv["id"] == cid)["pendingPlan"] is True
+
+    assert client.post("/api/chat/remote-koding", headers=owner, json={
+        "conversationId": cid, "runId": work_id, "content": "Execute the saved plan.", "planMode": "off", "toolPermission": "ask-each",
+    }).status_code == 202
+    assert waiting.wait(3)
+    approval = client.post("/api/conversations/sync", headers=owner, json=sync_body).json()["liveRun"]["approval"]
+    assert approval == {"key": "test-mobile-approval", "tool": "edit_file", "args": {"path": "app.js"}}
+    assert client.post("/api/chat/approve", headers=stranger, json={"key": approval["key"], "approved": True}).status_code == 404
+    assert client.post("/api/chat/approve", headers=owner, json={"key": approval["key"], "approved": True}).status_code == 200
+    wait_for_completion(work_id)
+    assert observed == {"permission": "ask-each", "plan": {"history": [], "pendingPlan": "Update content"}, "approved": True}
+
+
+def test_chat_sync_shows_run_then_saved_reply_and_rejects_stale_turn(client, auth, monkeypatch):
+    import app.routes.chat as chat_route
+
+    emitting, release = Event(), Event()
+
+    async def pipeline(opts):
+        opts["onChunk"]("First part. ")
+        emitting.set()
+        assert await asyncio.to_thread(release.wait, 6)
+        opts["onChunk"]("Done.")
+
+    monkeypatch.setattr(chat_route, "run_pipeline", pipeline)
+    phone = {"Authorization": f"Bearer {auth[0]}"}
+    login = client.post("/api/auth/login", json={"username": "workflow", "password": "secret123"}).json()
+    pc = {"Authorization": f"Bearer {login['token']}"}
+    created = client.post("/api/conversations", headers=phone, json={"model": "fake"}).json()["conversation"]
+    cid = created["id"]
+    body = {"conversationId": cid, "model": "fake", "messages": [{"role": "user", "content": "From my phone"}],
+            "turn": {"messageCount": 0, "lastTimestamp": None}}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        streaming = pool.submit(client.post, "/api/chat", headers=phone, json=body)
+        try:
+            assert emitting.wait(3)
+            current = client.post("/api/conversations/sync", headers=pc, json={
+                "known": {cid: created["updatedAt"]}, "conversationId": cid,
+            }).json()
+            updated = next(conv for conv in current["conversations"] if conv["id"] == cid)
+            assert [msg["content"] for msg in updated["messages"]] == ["From my phone"]
+            assert current["liveRun"]["userTimestamp"] == updated["messages"][0]["timestamp"]
+            assert current["liveRun"]["content"] == "First part. "
+        finally:
+            release.set()
+        assert streaming.result(timeout=3).status_code == 200
+
+    current = client.post("/api/conversations/sync", headers=pc, json={
+        "known": {cid: updated["updatedAt"]}, "conversationId": cid,
+    }).json()
+    updated = next(conv for conv in current["conversations"] if conv["id"] == cid)
+    assert current["liveRun"] is None
+    assert [msg["content"] for msg in updated["messages"]] == ["From my phone", "First part. Done."]
+    assert client.post("/api/chat", headers=pc, json=body).status_code == 409
+    body["turn"] = {"messageCount": 2, "lastTimestamp": updated["messages"][-1]["timestamp"], "replaceFrom": 0}
+    assert client.post("/api/chat", headers=pc, json=body).status_code == 200
+    updated = client.get(f"/api/conversations/{cid}", headers=phone).json()["conversation"]
+    assert [msg["content"] for msg in updated["messages"]] == ["From my phone", "First part. Done."]
+    assert client.delete(f"/api/conversations/{cid}", headers=pc).status_code == 200
+    sync = client.post("/api/conversations/sync", headers=phone, json={"known": {cid: updated["updatedAt"]}}).json()
+    assert cid in sync["deleted"]
+
+
+def test_legacy_replies_restore_ordered_tool_history_from_matching_logs(tmp_path, monkeypatch):
+    from app.services.session_log import restore_tool_history
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    logs = tmp_path / "session-logs"
+    logs.mkdir()
+
+    def event(seconds, type_, **fields):
+        return {"ts": datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(), "type": type_, **fields}
+
+    def write_log(name, owner, start):
+        events = [
+            event(start, "run:start", meta={"ownerId": owner, "conversationId": "agent"}),
+            event(start + 1, "tool:call", content=json.dumps({"tool": "read_file", "args": {"path": "app.js"}})),
+            event(start + 2, "tool:result", label="read_file", meta={"ok": True}, content="private file contents"),
+            event(start + 3, "tool:call", content=json.dumps({"tool": "edit_file", "args": {"path": "app.js"}})),
+            event(start + 4, "tool:result", label="edit_file", meta={"ok": False}, content="private diff"),
+            event(start + 5, "run:end"),
+        ]
+        (logs / f"{name}.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    write_log("matched", "owner", 12)
+    write_log("wrong-owner", "other", 12)
+    write_log("ambiguous-one", "owner", 31)
+    write_log("ambiguous-two", "owner", 32)
+    saved = {"agent": {"id": "agent", "mode": "agent", "ownerId": "owner", "messages": [
+        {"role": "user", "content": "Fix a bug", "timestamp": 10_000},
+        {"role": "assistant", "content": "Done", "timestamp": 20_000},
+        {"role": "user", "content": "Try again", "timestamp": 30_000},
+        {"role": "assistant", "content": "Done", "timestamp": 40_000},
+    ]}}
+    assert restore_tool_history(saved)
+    messages = saved["agent"]["messages"]
+    assert messages[1]["timeline"] == [
+        {"type": "tool", "tool": "read_file", "args": "app.js", "status": "done"},
+        {"type": "tool", "tool": "edit_file", "args": "app.js", "status": "error"},
+    ]
+    assert messages[3]["timeline"] == []
+    assert not restore_tool_history(saved)
+
+
 class TestAgentLoopWorkflow:
     """The multi-round loop: tools chain, run finishes, no false max-steps."""
+
+    @pytest.mark.parametrize("question", [
+        "`js/main.js` doesn't exist. The remaining work is to write it.\n\n"
+        "Can I go ahead and create **`js/main.js`**? I'd match the existing HTML.",
+        "The next step is to create `js/main.js`.\n\nShould I proceed?",
+    ])
+    def test_auto_continues_when_model_asks_to_create_the_missing_entry_point(self, tmp_path, question):
+        notices = []
+        result, rounds = _run_loop(str(tmp_path), [
+            json.dumps({"tool": "write_file", "args": {"path": "index.html", "content": '<script src="js/main.js"></script>'}}),
+            question,
+            json.dumps({"tool": "write_file", "args": {"path": "js/main.js", "content": "const ready = true;\n"}}),
+            "I created the missing entry point.",
+        ], messages=[{"role": "user", "content": "Build the web app, including its JavaScript entry point."}],
+            callbacks={"onNotice": notices.append})
+        assert rounds == 4
+        assert (tmp_path / "js/main.js").read_text(encoding="utf-8") == "const ready = true;\n"
+        assert "created the missing entry point" in result
+        assert notices == ["Continuing the requested workspace edit in Auto mode."]
+
+    def test_auto_permission_question_is_retried_only_once(self, tmp_path):
+        question = "Can I create `main.js`? I'll write the entry point."
+        result, rounds = _run_loop(str(tmp_path), [question, question], messages=[
+            {"role": "user", "content": "Build the entry point."},
+        ])
+        assert result == question and rounds == 2
+        assert not (tmp_path / "main.js").exists()
+
+    @pytest.mark.parametrize(("permission", "user_task", "question"), [
+        ("ask-each", "Build the entry point.", "Can I create `main.js`?"),
+        ("auto", "Review only. Do not edit anything.", "Can I create `main.js`?"),
+        ("auto", "Build the entry point.", "Should I create `main.js` or `app.js`?"),
+        ("auto", "Build the entry point.", "Should I proceed?"),
+        ("auto", "Build the entry point.", "I need your API key before proceeding. Can I create `main.js`?"),
+        ("auto", "Build the entry point.", "Can I create `../main.js`?"),
+    ])
+    def test_auto_still_returns_genuine_questions_and_honors_permissions(self, tmp_path, permission, user_task, question):
+        result, rounds = _run_loop(str(tmp_path), [question], toolPermission=permission, messages=[
+            {"role": "user", "content": user_task},
+        ])
+        assert result == question and rounds == 1
 
     def test_multi_round_tool_chain_completes(self, tmp_path):
         (tmp_path / "notes.txt").write_text("hello notes", encoding="utf-8")
@@ -859,22 +1222,10 @@ class TestCloudRoutingWorkflow:
         self._cleanup_settings(client)
 
 
-class TestThinkingSwapStaysHonest:
-    """The thinking swap tells the user "answering this one with X" — it must
-    only fire when X really answers.
-
-    gemma4:31b from Ollama Cloud is not installed on this machine, so every
-    capability probe 404s and the name heuristics cached it as "can't think":
-    every thinking turn was handed to the chat_thinking assignment and the
-    reply announced the swap. In Koding the same announcement was doubly wrong
-    — the agent runs the CODE assignment, so the announced model never ran.
-    """
-
-    def _prepare(self, client, monkeypatch, installed, swap_target="deepseek-v2:16b"):
+class TestExplicitReasoning:
+    def _prepare(self, client, monkeypatch):
         import app.pipeline as pipeline
 
-        # Self-contained: a leaked cloud setup would send the turn down the
-        # "cloud cleared → swap for a local model" path and hide what we test.
         client.put(
             "/api/settings",
             json={
@@ -886,34 +1237,25 @@ class TestThinkingSwapStaysHonest:
             headers={"Cookie": "settings_auth=1"},
         )
 
-        seen: dict[str, str] = {}
-
-        async def no_thinking(model):
-            return False
+        seen: dict[str, Any] = {}
 
         async def local_models():
-            return [{"name": name} for name in installed]
+            return [{"name": "local-chat"}, {"name": "coder"}]
 
         async def resolved(key):
-            if key == "chat_thinking":
-                return {"model": swap_target, "source": "local"}
+            assert key != "chat_thinking"
+            if key == "code":
+                return {"model": "coder", "source": "local"}
             return {"model": "local-chat", "source": "local"}
 
         async def no_search(*_args, **_kwargs):
             return {"search": False, "query": ""}
 
         async def fake_model(model, messages, tools, on_chunk, options):
-            seen.setdefault("models", []).append(model)
+            seen.setdefault("generations", []).append((model, options.think, options.reasoning_effort))
             on_chunk("Hello!")
             return {"content": "Hello!", "toolCalls": [], "metrics": {}}
 
-        async def fake_stream(model, messages, on_chunk, options):
-            seen.setdefault("models", []).append(model)
-            on_chunk("Hello!")
-            return "Hello!"
-
-        monkeypatch.setattr(pipeline, "stream_chat", fake_stream)
-        monkeypatch.setattr(pipeline, "_supports_thinking", no_thinking)
         monkeypatch.setattr(pipeline, "get_models", local_models)
         monkeypatch.setattr(pipeline, "get_resolved_model", resolved)
         monkeypatch.setattr(pipeline, "decide_search", no_search)
@@ -931,69 +1273,78 @@ class TestThinkingSwapStaysHonest:
         return out
 
     def _answering_model(self, body: str) -> str:
-        # model_info is emitted AFTER the thinking swap, so it is the model the
-        # client shows and the one the answer actually comes from.
         return next(e["model"] for e in self._events(body) if e.get("type") == "model_info")
 
-    def test_a_cloud_model_is_not_swapped(self, client, auth, monkeypatch):
+    @pytest.mark.parametrize(("selection", "expected"), [
+        (None, (False, None)),
+        ({"model": "local-chat", "effort": "off"}, (False, "off")),
+        ({"model": "local-chat", "effort": "high"}, (False, "high")),
+        ({"model": "local-chat", "enabled": True}, (True, None)),
+        ({"model": "local-chat", "enabled": False}, (False, None)),
+        ({"model": "coder", "effort": "high"}, (False, None)),
+    ])
+    def test_chat_applies_only_the_explicit_selection_for_its_model(self, client, auth, monkeypatch, selection, expected):
         token, _ = auth
-        seen = self._prepare(client, monkeypatch, installed=["gemma3:4b"])
-        r = client.post(
-            "/api/chat/",
-            json={
-                "model": "gemma4:31b",
-                "messages": [{"role": "user", "content": "why is the sky blue"}],
-                "thinkingEnabled": True,
-            },
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert r.status_code == 200
-        assert "can't think" not in r.text
-        assert self._answering_model(r.text) == "gemma4:31b"
-        assert seen["models"] and all(m == "gemma4:31b" for m in seen["models"])
+        seen = self._prepare(client, monkeypatch)
+        response = client.post("/api/chat/", json={
+            "model": "local-chat", "thinkingMode": "auto", "thinkingEnabled": True,
+            "reasoning": selection,
+            "messages": [{"role": "user", "content": "Explain why the sky is blue."}],
+        }, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200
+        assert self._answering_model(response.text) == "local-chat"
+        assert seen["generations"] == [("local-chat", *expected)]
 
-    def test_a_local_model_that_cannot_think_is_still_swapped(self, client, auth, monkeypatch):
-        token, _ = auth
-        seen = self._prepare(client, monkeypatch, installed=["gemma3:4b"])
-        r = client.post(
-            "/api/chat/",
-            json={
-                "model": "gemma3:4b",
-                "messages": [{"role": "user", "content": "why is the sky blue"}],
-                "thinkingEnabled": True,
-            },
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert r.status_code == 200
-        assert "can't think" in r.text
-        assert self._answering_model(r.text) == "deepseek-v2:16b"
-        assert seen["models"] and all(m == "deepseek-v2:16b" for m in seen["models"])
-
-    def test_koding_never_announces_a_swap_the_agent_will_not_make(self, client, auth, monkeypatch):
+    @pytest.mark.parametrize("selection_model", ["coder", "stale-coder", None])
+    def test_koding_reports_and_applies_reasoning_to_the_resolved_code_model(self, client, auth, monkeypatch, selection_model):
         token, _ = auth
         import app.agent as agent_mod
 
-        seen = self._prepare(client, monkeypatch, installed=["gemma3:4b"])
+        seen = self._prepare(client, monkeypatch)
 
         async def fake_agent_loop(opts):
-            seen["agent_model"] = opts["model"]
+            seen["model"] = opts["model"]
+            seen["effort"] = opts["reasoning_effort"]
+            seen["think"] = opts["think"]
             opts["callbacks"]["onChunk"]("Done.")
             return "Done."
 
         monkeypatch.setattr(agent_mod, "run_agent_loop", fake_agent_loop)
-        r = client.post(
-            "/api/chat/",
-            json={
-                "model": "gemma3:4b",
-                "mode": "agent",
-                "autoApply": True,
-                "messages": [{"role": "user", "content": "fix the bug in snake.py"}],
-            },
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert r.status_code == 200
-        assert "can't think" not in r.text
-        assert seen["agent_model"] == "gemma3:4b"
+        response = client.post("/api/chat/", json={
+            "model": "local-chat", "mode": "agent", "autoApply": True,
+            "reasoning": {"model": selection_model, "effort": "low"} if selection_model else None,
+            "messages": [{"role": "user", "content": "Fix the typo."}],
+        }, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200
+        assert self._answering_model(response.text) == seen["model"] == "coder"
+        assert seen["effort"] == ("low" if selection_model == "coder" else None)
+        assert seen["think"] is False
+
+    def test_account_reasoning_is_shared_and_used_for_the_next_request(self, client, auth, monkeypatch):
+        seen = self._prepare(client, monkeypatch)
+        credentials = {"username": "shared-reasoning", "password": "secret123"}
+        phone = client.post("/api/auth/register", json=credentials).json()
+        desktop = client.post("/api/auth/login", json=credentials).json()
+        phone_headers = {"Authorization": f"Bearer {phone['token']}"}
+        desktop_headers = {"Authorization": f"Bearer {desktop['token']}"}
+        payload = {"model": "local-chat", "value": "high"}
+        assert client.put("/api/auth/reasoning", json=payload).status_code == 401
+        previous = client.put("/api/auth/reasoning", headers=desktop_headers, json=payload).json()
+        saved = client.put("/api/auth/reasoning", headers=phone_headers, json={**payload, "value": "xhigh"}).json()
+        assert saved == {"models": {"local-chat": "xhigh"}, "revision": previous["revision"] + 1}
+        assert client.put("/api/auth/reasoning", headers=desktop_headers,
+                          json={**payload, "onlyIfMissing": True}).json() == saved
+        sync = client.post("/api/conversations/sync", headers=desktop_headers, json={"known": {}}).json()
+        assert sync["reasoningPreferences"] == saved
+        other = client.post("/api/conversations/sync", headers={"Authorization": f"Bearer {auth[0]}"},
+                            json={"known": {}}).json()
+        assert "local-chat" not in other["reasoningPreferences"]["models"]
+        reply = client.post("/api/chat", headers=desktop_headers, json={
+            "model": "local-chat", "reasoning": {"model": "local-chat", "effort": "high"},
+            "messages": [{"role": "user", "content": "Explain why the sky is blue."}],
+        })
+        assert reply.status_code == 200
+        assert seen["generations"] == [("local-chat", False, "xhigh")]
 
 
 # ─────────────────────────────────────────────────────────────

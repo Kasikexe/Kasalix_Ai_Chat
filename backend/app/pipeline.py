@@ -1,7 +1,7 @@
 """Chat pipeline — mirrors backend/src/services/pipeline.ts.
 
 The orchestrator: intent detection, dangerous-request guard, cloud routing,
-adaptive thinking, web-search/file/memory context gathering, the model-driven
+per-request reasoning, web-search/file/memory context gathering, the model-driven
 tool loop (web_search + draw_image in chat), the guaranteed draw-image path,
 agent (Koding) branching, and the vision → planning → code → summary pipeline.
 """
@@ -26,9 +26,10 @@ from .logger import error as log_error, info as log_info, warn as log_warn
 from .memory import get_memory
 from .model_assignments import get_model_assignment, get_resolved_model
 from .ollama_client import OllamaError, StreamOptions, get_models, stream_chat, stream_chat_with_tools
+from .reasoning_preferences import get_reasoning_preferences
 from .search import decide_search, search_web, set_source_sink
 from .settings_store import get_cloud_settings
-from .tools import detect_tool, execute_tool, get_all_tools, is_probably_math_expression
+from .tools import detect_tool, execute_tool, get_all_tools
 from .models import Message
 
 # Cloud routing state — resolved once per pipeline run. Contextvars keep
@@ -344,45 +345,6 @@ def resolve_search_query(message: str, history: list[Message] | None = None) -> 
     return previous_topic(history, current)
 
 
-def needs_thinking(user_message: str) -> bool:
-    """Adaptive thinking heuristic — mirrors the TS export."""
-    text = re.sub(r"\[image:[^\]]+\]", "", user_message or "").strip()
-    if not text or len(text) < 4:
-        return False
-    lower = text.lower()
-
-    ack = re.compile(
-        r"^(hi|hello|hey|thanks|thank you|ok|okay|yes|no|yeah|nope|sure|great|cool|good|lol|haha|awesome|perfect|nice|bye|goodbye|alright|got it|understood|makes sense|thanks a lot)$",
-        re.IGNORECASE,
-    )
-    if ack.match(lower):
-        return False
-
-    math_vocab = re.search(
-        r"\b(calculate|compute|solve|equation|algebra|geometry|probability|statistics?|percentage|fraction|derivative|integral)\b", lower
-    )
-    expr_candidate = re.sub(r"^(calculate|what (?:is|'s)|compute|solve|evaluate)\s+", "", text, flags=re.IGNORECASE).strip()
-    if math_vocab or is_probably_math_expression(expr_candidate):
-        return True
-
-    reasoning = re.compile(
-        r"\b(analy[sz]e|compare|contrast|explain why|prove|deduce|derive|predict|justify|logic|puzzle|hypothes|evaluate|interpret|implications|consequences|trade-offs?|pros and cons|should (i|you|we)|is it (better|worse|ethical|fair|correct)|what would happen|how (would|can|should)|why (is|are|does|do|would|should))\b"
-    )
-    if reasoning.search(lower):
-        return True
-
-    if re.search(r"\bwhich\b.*\b(better|worse|best|cheaper|faster|stronger|more reliable)\b", text, re.IGNORECASE):
-        return True
-
-    question_count = text.count("?")
-    if question_count >= 2:
-        return True
-    if len(text) > 100 and question_count >= 1:
-        return True
-
-    return False
-
-
 async def list_workspace_files(ws_path: str) -> str:
     import os
 
@@ -527,7 +489,7 @@ async def run_internal_stage(
     on_stage: Callable[[str], None] | None = None,
 ) -> str:
     """Internal stage: runs the model without streaming output to the user."""
-    log_info(f'[pipeline] Internal stage "{stage_name}" — model: {model}, think: {think}')
+    log_info(f'[pipeline] Internal stage "{stage_name}" — model: {model}')
     output: list[str] = []
     first_chunk = False
 
@@ -549,6 +511,7 @@ async def run_internal_stage(
             temperature=(extra_opts or {}).get("temperature"),
             top_p=(extra_opts or {}).get("top_p"),
             max_tokens=(extra_opts or {}).get("max_tokens"),
+            reasoning_effort=(extra_opts or {}).get("reasoning_effort"),
         ),
     )
     log_info(f'[pipeline] Stage "{stage_name}" done. Length: {len("".join(output))}')
@@ -567,7 +530,7 @@ async def run_visible_stage(
     on_metrics: Callable[[dict[str, int]], None] | None = None,
 ) -> str:
     """Visible stage: streams output to the user."""
-    log_info(f'[pipeline] Visible stage "{stage_name}" — model: {model}, think: {think}')
+    log_info(f'[pipeline] Visible stage "{stage_name}" — model: {model}')
     output: list[str] = []
 
     def chunk_cb(chunk: str) -> None:
@@ -587,6 +550,9 @@ async def run_visible_stage(
             temperature=(extra_opts or {}).get("temperature"),
             top_p=(extra_opts or {}).get("top_p"),
             max_tokens=(extra_opts or {}).get("max_tokens"),
+            reasoning_effort=(extra_opts or {}).get("reasoning_effort"),
+            conversation_id=(extra_opts or {}).get("conversation_id"),
+            on_usage=(extra_opts or {}).get("on_usage"),
             on_metrics=on_metrics,
         ),
     )
@@ -660,6 +626,13 @@ async def run_chat_tool_loop(
 
     saved_images: list[str] = []
     wants_image = detect_image_request(user_input)
+    settings = extra_opts or {}
+    options = StreamOptions(
+        signal=signal, think=think, on_thinking=on_thinking,
+        temperature=settings.get("temperature"), top_p=settings.get("top_p"), max_tokens=settings.get("max_tokens"),
+        reasoning_effort=settings.get("reasoning_effort"), conversation_id=settings.get("conversation_id"),
+        on_usage=settings.get("on_usage"), base_url=_cloud_endpoint.get() or None, api_key=_cloud_api_key.get() or None,
+    )
 
     for round_no in range(MAX_TOOL_ROUNDS):
         if on_stage:
@@ -669,19 +642,7 @@ async def run_chat_tool_loop(
                 else ("chat:thinking" if round_no == 0 else "tool:executing")
             )
         log_info(f"[pipeline] Tool round {round_no + 1}/{MAX_TOOL_ROUNDS} — {model}")
-        result = await stream_chat_with_tools(
-            model, loop_messages, tools, on_chunk,
-            StreamOptions(
-                signal=signal,
-                think=think,
-                on_thinking=on_thinking,
-                temperature=(extra_opts or {}).get("temperature"),
-                top_p=(extra_opts or {}).get("top_p"),
-                max_tokens=(extra_opts or {}).get("max_tokens"),
-                base_url=_cloud_endpoint.get() or None,
-                api_key=_cloud_api_key.get() or None,
-            ),
-        )
+        result = await stream_chat_with_tools(model, loop_messages, tools, on_chunk, options)
         content = result["content"]
         tool_calls = result["toolCalls"]
 
@@ -715,19 +676,7 @@ async def run_chat_tool_loop(
 
     # Cap reached — one final pass without tools
     log_info(f"[pipeline] Tool loop cap ({MAX_TOOL_ROUNDS}) reached — final plain pass")
-    final = await stream_chat_with_tools(
-        model, loop_messages, [], on_chunk,
-        StreamOptions(
-            signal=signal,
-            think=think,
-            on_thinking=on_thinking,
-            temperature=(extra_opts or {}).get("temperature"),
-            top_p=(extra_opts or {}).get("top_p"),
-            max_tokens=(extra_opts or {}).get("max_tokens"),
-            base_url=_cloud_endpoint.get() or None,
-            api_key=_cloud_api_key.get() or None,
-        ),
-    )
+    final = await stream_chat_with_tools(model, loop_messages, [], on_chunk, options)
     if on_metrics:
         try:
             on_metrics(final.get("metrics") or {})
@@ -849,7 +798,7 @@ async def run_draw_image_chat(o: dict[str, Any]) -> str:
         o["think"],
         o["on_chunk"],
         o.get("signal"),
-        {"temperature": o.get("temperature"), "top_p": o.get("top_p"), "max_tokens": o.get("max_tokens")},
+        o,
         o.get("on_thinking"),
         o.get("on_stage"),
         to_chat_tools(),
@@ -1035,34 +984,6 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
     except Exception as e:  # noqa: BLE001
         log_error("[pipeline] Failed to resolve chat model:", e)
 
-    # ─── Adaptive thinking ─────────────────────────────────
-    thinking_mode = opts.get("thinkingMode") or ("off" if opts.get("thinkingEnabled") is False else "auto")
-    last_user_for_think = next((m for m in reversed(messages) if m.get("role") == "user"), None)
-    is_agent_mode = mode == "agent"
-    think = False if thinking_mode == "off" else (True if is_agent_mode else needs_thinking(last_user_for_think.get("content", "") if last_user_for_think else ""))
-    log_info(f"[pipeline] Thinking mode: {thinking_mode}, agent: {is_agent_mode} → think: {think}")
-
-    # The swap is only meaningful for a LOCAL chat model, and only in chat mode:
-    #  · the capability probe describes this machine's Ollama, so a cloud model
-    #    (not installed here) always looks like it "can't think" — the local
-    #    request path now sends `think` to custom endpoints anyway;
-    #  · Koding/agent runs use the CODE assignment, so swapping the chat model
-    #    and announcing it answered with a different model would be a lie.
-    if (
-        think
-        and not is_agent_mode
-        and (uses_kasalix_engine() or await model_installed_locally(model))
-        and (await _supports_thinking(model)) is False
-    ):
-        resolved = await get_resolved_model("chat_thinking")
-        if resolved["model"] and resolved["model"] != model:
-            log_info(f"[pipeline] Auto-thinking: {model} can't think → using {resolved['model']} (source: {resolved['source']})")
-            # Say so in the reply: the swap used to be silent, so testing a
-            # non-thinking model looked like it "answered" when another model
-            # did, and the thinking the user saw came from that other model.
-            on_chunk(f"_⚙️ {model} can't think — answering this one with {resolved['model']}._\n\n")
-            model = resolved["model"]
-
     # Cloud routing was probed and failed — the model name may still be a
     # cloud-only one (resolved local because no cloud assignment existed).
     # Swap it for a locally installed model so the call actually succeeds.
@@ -1086,6 +1007,16 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
             model = requested_model or local_model
             log_info(f"[pipeline] Cloud cleared, forcing local: {model}")
 
+    run_agent = mode == "agent" and opts.get("autoApply") is True and not intent["hasImage"]
+    if run_agent:
+        code_model = (await get_resolved_model("code"))["model"]
+        if code_model and code_model != model:
+            if await model_installed_locally(code_model):
+                log_info(f"[pipeline] Agent mode: using code model {code_model} instead of chat model {model}")
+                model = code_model
+            else:
+                log_warn(f"[pipeline] Code model {code_model} not installed — using {model} instead")
+
     # Report final model to frontend. The source MUST reflect the routing
     # that will actually happen (cloud endpoint set or not) — the assignment
     # lookup alone reported "cloud" for fallback-local models after a probe
@@ -1097,29 +1028,26 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
     except Exception:  # noqa: BLE001
         pass
 
+    reasoning = opts.get("reasoning") or {}
+    same_model = reasoning.get("model") == model
+    think = same_model and reasoning.get("enabled") is True
+    effort = reasoning.get("effort") if same_model else None
+    shared = get_reasoning_preferences(user_id)["models"].get(model) if user_id else None
+    if shared is not None:
+        think = shared is True
+        effort = shared if isinstance(shared, str) else None
+    log_info(f"[pipeline] Reasoning requested for {model}: {effort or ('on' if think else 'off')}")
+    generation_settings = {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens}
+    reply_settings = {**generation_settings, "reasoning_effort": effort,
+                      "conversation_id": opts.get("engineConversationId"), "on_usage": opts.get("onUsage")}
+
     # ─── AGENT LOOP (auto-apply mode) ─────────────────────
-    if mode == "agent" and opts.get("autoApply") is True and not intent["hasImage"]:
+    if run_agent:
         log_info("[pipeline] Koding mode with auto-apply — running autonomous loop")
         memory_context = await build_memory_context(memory_user_id, plugin_scoped=plugin_scoped_memory)
-        agent_model = (await get_resolved_model("code"))["model"]
-        # Hard-fail guard: the code assignment may name a model that isn't
-        # installed (fresh install, deleted model) — the whole Koding turn
-        # then died with a 404 before doing anything. Fall back to the model
-        # the user actually picked.
-        if agent_model and agent_model != model:
-            try:
-                installed = {m.get("name") or "" for m in await get_models()}
-                base = agent_model.split(":")[0]
-                if agent_model not in installed and not any(n.split(":")[0] == base for n in installed):
-                    log_warn(f"[pipeline] Code model {agent_model} not installed — using {model} instead")
-                    agent_model = model
-            except Exception:  # noqa: BLE001
-                pass
-        if agent_model and agent_model != model:
-            log_info(f"[pipeline] Agent mode: using code model {agent_model} instead of chat model {model}")
         return await run_agent_loop(
             {
-                "model": agent_model or model,
+                "model": model,
                 "messages": messages,
                 "workspacePath": workspace_path,
                 "autoApply": True,
@@ -1128,9 +1056,11 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
                 "conversationId": opts.get("conversationId"),
                 "signal": signal,
                 "think": think,
+                **reply_settings,
                 "askKey": opts.get("conversationId"),
                 "resumeState": opts.get("resumeState"),
                 "toolPermission": opts.get("toolPermission"),
+                "remoteKoding": opts.get("remoteKoding"),
                 "cloudEndpoint": _cloud_endpoint.get() or None,
                 "cloudApiKey": _cloud_api_key.get() or None,
                 "planMode": opts.get("planMode"),
@@ -1151,9 +1081,6 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
                     "onBrowserAction": opts.get("onBrowserAction"),
                     "onPlan": opts.get("onPlan"),
                 },
-                "temperature": temperature,
-                "top_p": top_p,
-                "max_tokens": max_tokens,
                 "extraContext": memory_context or None,
                 "kodingActionSettings": opts.get("kodingActionSettings"),
             }
@@ -1161,7 +1088,7 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
 
     log_info(
         f"[pipeline] Intent: hasImage={intent['hasImage']}, wantsCode={intent['wantsCode']}, "
-        f"wantsFileInfo={intent['wantsFileInfo']}, wantsTool={intent['wantsTool']}, think={think}"
+        f"wantsFileInfo={intent['wantsFileInfo']}, wantsTool={intent['wantsTool']}"
     )
 
     # ─── Message Truncation ───────────────────────────────
@@ -1320,7 +1247,7 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
             agent_messages: list[Message] = [{"role": "system", "content": agent_system}, *messages]
             return await run_visible_stage(
                 "chat", model, agent_messages, think, on_chunk, signal,
-                {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
+                reply_settings,
                 on_thinking, on_metrics,
             )
 
@@ -1368,9 +1295,7 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
                     "requestText": user_text,
                     "think": think,
                     "signal": signal,
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "max_tokens": max_tokens,
+                    **reply_settings,
                     "on_chunk": on_chunk,
                     "on_thinking": on_thinking,
                     "on_stage": on_stage,
@@ -1379,7 +1304,7 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
 
         return await run_chat_tool_loop(
             "chat", model, chat_messages, think, on_chunk, signal,
-            {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
+            reply_settings,
             on_thinking, None, to_chat_tools(),
             on_metrics=on_metrics,
         )
@@ -1547,8 +1472,8 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
             code_model, code_source = code["model"], code["source"]
             log_info(f"[pipeline] Code model: {code_model} (source: {code_source})")
             code_output = await run_internal_stage(
-                "code", code_model, code_messages, think, signal,
-                {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
+                "code", code_model, code_messages, think if code_model == model else False, signal,
+                reply_settings if code_model == model else generation_settings,
                 on_thinking, on_stage,
             )
             log_info(f"[pipeline] Code done. Length: {len(code_output)}")
@@ -1597,14 +1522,11 @@ async def run_pipeline(opts: dict[str, Any]) -> str:
     ]
 
     return await run_visible_stage(
-        "chat", model, summary_messages, False, on_chunk, signal,
-        {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
+        "chat", model, summary_messages, think, on_chunk, signal,
+        reply_settings,
         on_thinking, on_metrics,
     )
 
 
 async def _noop_str() -> str:
     return ""
-
-
-from .capabilities import supports_thinking as _supports_thinking  # noqa: E402

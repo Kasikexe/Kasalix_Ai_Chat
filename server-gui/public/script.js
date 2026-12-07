@@ -55,7 +55,7 @@ let state = {
   engine: 'ollama',
   startupEngine: 'ask',
   engineContext: 4096,
-  engineMaxOutputTokens: 0,
+  engineUseMtp: false,
   autoDownloadEngineUpdates: true,
 };
 
@@ -66,13 +66,16 @@ async function loadGuiSettings() {
     if (saved.httpMode !== undefined) state.httpMode = saved.httpMode;
     if (saved.autoStart !== undefined) state.autoStart = saved.autoStart;
     if (['ask', 'ollama', 'kasalix'].includes(saved.startupEngine)) state.startupEngine = saved.startupEngine;
-    if (Number.isInteger(saved.engineContext) && saved.engineContext >= 512 && saved.engineContext <= 131072) state.engineContext = saved.engineContext;
-    if (Number.isInteger(saved.engineMaxOutputTokens) && saved.engineMaxOutputTokens >= 1 && saved.engineMaxOutputTokens <= 131071) state.engineMaxOutputTokens = saved.engineMaxOutputTokens;
+    if (Number.isInteger(saved.engineContext) && saved.engineContext >= 512) {
+      state.engineContext = Math.min(saved.engineContext, Number($('engineContext').max));
+    }
     state.autoDownloadEngineUpdates = saved.autoDownloadEngineUpdates !== false;
+    state.engineUseMtp = saved.engineUseMtp === true;
   }
   // Apply toggles
   httpToggle.classList.toggle('toggle-on', state.httpMode);
   autoStartToggle.classList.toggle('toggle-on', state.autoStart);
+  renderEngineMtp();
 }
 
 async function saveGuiSettings() {
@@ -81,7 +84,7 @@ async function saveGuiSettings() {
     autoStart: state.autoStart,
     startupEngine: state.startupEngine,
     engineContext: state.nextEngineContext ?? state.engineContext,
-    engineMaxOutputTokens: state.nextEngineMaxOutputTokens ?? state.engineMaxOutputTokens,
+    engineUseMtp: state.engineUseMtp,
     autoDownloadEngineUpdates: state.autoDownloadEngineUpdates,
   });
 }
@@ -265,6 +268,172 @@ let engineSettingsBusy = false;
 let engineRelease;
 let engineCanRestart = false;
 let engineCanInstall = false;
+let engineModelSettings;
+let engineModelSettingsBusy = false;
+let readEngineModelFields = () => ({});
+
+function setEngineModelSettingsBusy(busy) {
+  engineModelSettingsBusy = busy;
+  $('engineRefreshModels').disabled = busy;
+  $('engineTuningModel').disabled = busy || !engineModelSettings?.models.length;
+  $('engineModelSettingsFields').disabled = busy;
+  $('engineSaveModel').disabled = busy;
+  $('engineResetModel').disabled = busy;
+}
+
+function renderEngineModelFields(model, profile) {
+  const fields = $('engineModelSettingsFields');
+  fields.replaceChildren();
+  const groups = new Map();
+  const readers = [];
+  function addField(group, id, field, value, isTuning = false) {
+    let grid = groups.get(group);
+    if (!grid) {
+      const section = document.createElement('section');
+      section.className = 'engine-model-group';
+      const heading = document.createElement('h4');
+      heading.textContent = group;
+      grid = document.createElement('div');
+      grid.className = 'engine-model-grid';
+      section.append(heading, grid);
+      fields.append(section);
+      groups.set(group, grid);
+    }
+    const wrapper = document.createElement('div');
+    wrapper.className = 'engine-model-field';
+    const label = document.createElement('label');
+    label.textContent = field.label;
+    const choices = field.choices;
+    const input = document.createElement(choices ? 'select' : 'input');
+    input.id = `engine-model-field-${readers.length}`;
+    label.htmlFor = input.id;
+    if (choices) {
+      input.className = 'ollama-setting-select';
+      input.add(new Option('Default', ''));
+      choices.forEach((choice, index) => {
+        input.add(new Option(typeof choice === 'boolean' ? (choice ? 'On' : 'Off') : choice, String(index)));
+      });
+      input.value = choices.includes(value) ? String(choices.indexOf(value)) : '';
+    } else {
+      input.className = 'apikeys-input';
+      input.type = 'number';
+      input.step = field.type === 'integer' ? '1' : 'any';
+      input.min = field.min;
+      input.max = field.max;
+      input.placeholder = 'Default';
+      input.value = value ?? '';
+    }
+    const help = document.createElement('p');
+    help.id = `${input.id}-help`;
+    help.textContent = field.description;
+    input.setAttribute('aria-describedby', help.id);
+    wrapper.append(label, input, help);
+    grid.append(wrapper);
+    readers.push((settings) => {
+      if (input.value === '') return;
+      const target = isTuning ? settings.tuning : settings;
+      target[id] = choices ? choices[Number(input.value)] : input.valueAsNumber;
+    });
+  }
+
+  $('engineModelSettingsForm').hidden = !model;
+  if (!model) return;
+  const limit = model.maxContext || 131_072;
+  addField('Model loading', 'context', {
+    label: 'Context size (tokens)', type: 'integer', min: Math.min(512, limit), max: limit,
+    description: `Defaults to the server context size. This model supports up to ${limit.toLocaleString()} tokens.`,
+  }, profile.context);
+  if (model.supportsImages) {
+    addField('Model loading', 'vision', { label: 'Vision', choices: [true, false],
+      description: 'By default, the Engine enables vision when the request contains an image.' }, profile.vision);
+  }
+  if (model.supportsMtp) {
+    addField('Model loading', 'mtp', { label: 'Multi-token prediction (MTP)', choices: [true, false],
+      description: 'Overrides the server MTP preference. MTP and edit drafting cannot run together.' }, profile.mtp);
+  }
+  if (model.supportsEditDraft) {
+    addField('Model loading', 'editDraft', { label: 'Edit drafting', choices: [true, false],
+      description: 'Overrides the Engine default for edit drafting.' }, profile.editDraft);
+  }
+  const groupLabels = { hardware: 'Hardware', prompt: 'Prompt processing', experts: 'Experts', mtp: 'MTP drafting' };
+  for (const [id, field] of Object.entries(engineModelSettings.tuningOptions)) {
+    if (model.tuningOptions?.includes(id)) {
+      addField(groupLabels[field.group] || field.group || 'Tuning', id, field, profile.tuning?.[id], true);
+    }
+  }
+  addField('Generation', 'temperature', { label: 'Temperature', type: 'number', min: 0, max: 2,
+    description: 'Overrides the request temperature for this model.' }, profile.temperature);
+  addField('Generation', 'top_p', { label: 'Top P', type: 'number', min: 0, max: 1,
+    description: 'Overrides the request Top P for this model.' }, profile.top_p);
+  addField('Generation', 'cache_prompt', { label: 'Prompt caching', choices: [true, false],
+    description: 'Reuse matching prompt tokens in the same conversation. On by default.' }, profile.cache_prompt);
+  readEngineModelFields = () => {
+    const settings = { tuning: Object.create(null) };
+    readers.forEach(read => read(settings));
+    return settings;
+  };
+}
+
+function selectEngineModel() {
+  const id = $('engineTuningModel').value;
+  const model = engineModelSettings.models.find(entry => entry.id === id);
+  const profile = Object.hasOwn(engineModelSettings.profiles, id) ? engineModelSettings.profiles[id] : {};
+  renderEngineModelFields(model, profile ?? {});
+  $('engineModelSettingsStatus').textContent = model ? '' : 'Add a GGUF to your Engine model folder, then refresh.';
+}
+
+async function loadEngineModelSettings() {
+  if (engineModelSettingsBusy) return;
+  const selector = $('engineTuningModel');
+  const status = $('engineModelSettingsStatus');
+  setEngineModelSettingsBusy(true);
+  status.textContent = 'Loading models…';
+  try {
+    const result = await API.getEngineModelSettings();
+    if (result.error) throw new Error(result.error);
+    engineModelSettings = result;
+    const selected = selector.value;
+    selector.replaceChildren(...result.models.map(model => new Option(
+      model.label && model.label !== model.id ? `${model.label} · ${model.id}` : model.id, model.id,
+    )));
+    if (result.models.some(model => model.id === selected)) selector.value = selected;
+    selectEngineModel();
+  } catch (error) {
+    engineModelSettings = undefined;
+    selector.replaceChildren();
+    $('engineModelSettingsForm').hidden = true;
+    status.textContent = error.message;
+  } finally {
+    setEngineModelSettingsBusy(false);
+  }
+}
+
+$('engineRefreshModels').onclick = loadEngineModelSettings;
+$('engineTuningModel').onchange = selectEngineModel;
+$('engineResetModel').onclick = () => {
+  const model = engineModelSettings.models.find(entry => entry.id === $('engineTuningModel').value);
+  renderEngineModelFields(model, {});
+  $('engineModelSettingsStatus').textContent = 'Save model settings to restore defaults.';
+};
+$('engineModelSettingsForm').onsubmit = async (event) => {
+  event.preventDefault();
+  if (engineModelSettingsBusy) return;
+  const id = $('engineTuningModel').value;
+  const settings = readEngineModelFields();
+  const status = $('engineModelSettingsStatus');
+  setEngineModelSettingsBusy(true);
+  status.textContent = 'Saving model settings…';
+  try {
+    const result = await API.saveEngineModelSettings(id, settings);
+    if (!result.success) throw new Error(result.error);
+    engineModelSettings.profiles = { ...engineModelSettings.profiles, [id]: result.profile };
+    status.textContent = 'Saved. These settings will apply the next time Chat or Koding uses this model.';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    setEngineModelSettingsBusy(false);
+  }
+};
 
 function setEngineSettingsBusy(busy) {
   engineSettingsBusy = busy;
@@ -273,10 +442,16 @@ function setEngineSettingsBusy(busy) {
   $('engineRestart').disabled = busy || !engineCanRestart;
 }
 
+function renderEngineMtp() {
+  const control = $('engineMtp');
+  control.classList.toggle('toggle-on', state.engineUseMtp);
+  control.setAttribute('aria-checked', String(state.engineUseMtp));
+}
+
 async function enterEngineView() {
+  if (!engineModelSettings) void loadEngineModelSettings();
   $('enginePreference').value = state.startupEngine;
   $('engineContext').value = state.nextEngineContext ?? state.engineContext;
-  $('engineMaxOutputTokens').value = (state.nextEngineMaxOutputTokens ?? state.engineMaxOutputTokens) || '';
   $('engineAutoDownload').checked = state.autoDownloadEngineUpdates;
   $('engineSessionStatus').textContent = `${engineName()} is selected for this session.`;
   const status = await API.getEngineStatus();
@@ -320,6 +495,25 @@ async function checkEngineRelease(autoDownload = false) {
 }
 
 $('engineCheck').onclick = () => checkEngineRelease();
+$('engineMtp').onclick = async () => {
+  const control = $('engineMtp');
+  const previous = state.engineUseMtp;
+  const message = $('engineMtpError');
+  message.hidden = true;
+  control.disabled = true;
+  state.engineUseMtp = !previous;
+  try {
+    const result = await saveGuiSettings();
+    if (!result.success) throw new Error(result.error);
+  } catch (error) {
+    state.engineUseMtp = previous;
+    message.textContent = error.message;
+    message.hidden = false;
+  } finally {
+    renderEngineMtp();
+    control.disabled = false;
+  }
+};
 $('engineRestart').onclick = async () => {
   if (engineSettingsBusy || !engineCanRestart) return;
   setEngineSettingsBusy(true);
@@ -360,11 +554,9 @@ $('engineInstall').onclick = async () => {
 
 $('engineSave').onclick = async () => {
   const context = $('engineContext');
-  const output = $('engineMaxOutputTokens');
-  if (!context.reportValidity() || !context.value || !output.reportValidity()) return;
+  if (!context.reportValidity() || !context.value) return;
   state.startupEngine = $('enginePreference').value;
   state.nextEngineContext = Number(context.value);
-  state.nextEngineMaxOutputTokens = Number(output.value);
   state.autoDownloadEngineUpdates = $('engineAutoDownload').checked;
   const result = await saveGuiSettings();
   $('engineSaveStatus').textContent = result.success ? 'Saved for next startup' : result.error;
@@ -441,7 +633,7 @@ async function startServer() {
   startBtn.disabled = true;
   startBtn.textContent = 'Starting...';
 
-  const result = await API.startServer(state.httpMode, state.engineContext, state.engineMaxOutputTokens);
+  const result = await API.startServer(state.httpMode, state.engineContext);
 
   if (result.success) {
     state.serverRunning = true;
@@ -992,24 +1184,22 @@ tabs.forEach((t) => t.addEventListener('click', () => switchView(t.dataset.view)
 // Models View — Model Assignments
 // ══════════════════════════════════════════════════════
 const MODEL_KEYS = [
-  'chat', 'chat_thinking', 'code', 'vision', 'extraction',
+  'chat', 'code', 'vision', 'extraction',
   'search',
 ];
 const MODEL_LABELS = {
   chat: 'Chat',
-  chat_thinking: 'Chat (Thinking)',
   code: 'Code Generation',
   vision: 'Vision Analysis',
   extraction: 'Memory Extraction',
   search: 'Web Search',
 };
 const MODEL_ICONS = {
-  chat: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>', chat_thinking: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 0-4 4c0 .5.1 1 .3 1.4A3.5 3.5 0 0 0 5 11c0 1.3.7 2.4 1.6 3A3 3 0 0 0 6 17a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3 3 3 0 0 0-.6-3A3.5 3.5 0 0 0 19 11a3.5 3.5 0 0 0-3.3-3.6c.2-.4.3-.9.3-1.4a4 4 0 0 0-4-4z"/></svg>', code: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>', vision: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+  chat: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>', code: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>', vision: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
   extraction: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 0-4 4c0 .5.1 1 .3 1.4A3.5 3.5 0 0 0 5 11c0 1.3.7 2.4 1.6 3A3 3 0 0 0 6 17a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3 3 3 0 0 0-.6-3A3.5 3.5 0 0 0 19 11a3.5 3.5 0 0 0-3.3-3.6c.2-.4.3-.9.3-1.4a4 4 0 0 0-4-4z"/></svg>', search: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>',
 };
 const DEFAULT_ASSIGNMENTS = {
   chat: 'qwen3:4b',
-  chat_thinking: 'qwen3:4b',
   code: 'qwen2.5-coder:7b',
   vision: 'qwen2.5vl:3b',
   extraction: 'qwen2.5:3b',
@@ -1022,12 +1212,8 @@ const DEFAULT_ASSIGNMENTS = {
 const MODEL_USED_FOR = {
   chat: [
     'Regular chatting (Chat mode and inside Koding narration)',
-    'Thinking ON — used when this model supports thinking itself',
+    'Chat reasoning levels, when supported by this model',
     'Conversation titles (auto-generated from the first message)',
-  ],
-  chat_thinking: [
-    'Thinking ON — only used when the Chat model itself can\'t think',
-    'Unused when Chat supports thinking (the toggle just flips a flag on it)',
   ],
   code: [
     'Koding (agent) mode — the autonomous multi-tool loop',
@@ -1111,8 +1297,8 @@ async function loadModelsView() {
   for (const k of MODEL_KEYS) if (k in savedCloud) cloudAssignments[k] = savedCloud[k] ?? '';
   // Legacy: older settings stored separate thinking/fast chat models —
   // migrate the old "thinking" choice to the single chat role.
-  if (!saved.chat && saved.chat_thinking) localAssignments.chat = saved.chat_thinking;
-  else if (!saved.chat && saved.chat_fast) localAssignments.chat = saved.chat_fast;
+  if (!('chat' in saved) && saved.chat_thinking) localAssignments.chat = saved.chat_thinking;
+  else if (!('chat' in saved) && saved.chat_fast) localAssignments.chat = saved.chat_fast;
   $('modelsCount').textContent = installedModels.length + ' model' + (installedModels.length === 1 ? '' : 's') + ' installed';
   await fetchModelUsageMap();
   renderModelsGrid();
@@ -1127,7 +1313,7 @@ function suggestFor(key) {
     const c = installedModels.find((m) => /coder|deepseek-coder/i.test(m.name));
     if (c) return c.name;
   }
-  if (key === 'chat' || key === 'chat_thinking') {
+  if (key === 'chat') {
     const t = installedModels.find((m) => /qwen3|deepseek-r1|qwq/i.test(m.name));
     if (t) return t.name;
   }
@@ -1158,14 +1344,9 @@ function usedForHtml(key) {
 
 function renderModelsGrid() {
   const grid = $('modelsGrid');
-  // The dedicated Chat (Thinking) card only matters when the base Chat model
-  // can't think — when Chat supports thinking, the toggle just flips the flag
-  // on that same model and there's nothing extra to configure.
-  const chatSupportsThinking = installedModels.find((m) => m.name === localAssignments.chat)?.supportsThinking;
-  const visibleKeys = MODEL_KEYS.filter((k) => k !== 'chat_thinking' || !chatSupportsThinking);
 
   // ── Local section ──────────────────────────────
-  const localSection = visibleKeys.map((key) => {
+  const localSection = MODEL_KEYS.map((key) => {
     const cur = localAssignments[key];
     const suggestion = suggestFor(key);
     const chips = installedModels
@@ -1175,18 +1356,12 @@ function renderModelsGrid() {
         const size = m.details && m.details.parameter_size
           ? `<span class="chip-size">${esc(m.details.parameter_size)}</span>`
           : '';
-        const thinkingLabel = key === 'chat' || key === 'chat_thinking'
+        const thinkingLabel = key === 'chat' || key === 'code'
           ? m.supportsThinking === false ? 'no thinking' : m.supportsThinking === null ? 'thinking unknown' : ''
           : '';
         return `<button class="model-chip${sel ? ' selected' : ''}" data-key="${key}" data-model="${esc(m.name)}">${esc(m.label || m.name)}${thinkingLabel ? `<span class="chip-nothink">${thinkingLabel}</span>` : ''}${size}</button>`;
       })
       .join('');
-    const thinkingNote = key === 'chat' && cur && chatSupportsThinking === false
-      ? '<div class="model-note">This model has no thinking mode — a separate Thinking model below is used while the Thinking toggle is on.</div>'
-      : '';
-    const thinkingRoleNote = key === 'chat_thinking'
-      ? '<div class="model-note">Used only when the Thinking toggle is ON, because the Chat model above can\'t think.</div>'
-      : '';
     const suggBtn = suggestion && suggestion !== cur
       ? `<button class="model-chip suggestion" data-key="${key}" data-model="${esc(suggestion)}">${S_SPARK} ${esc(suggestion)}</button>`
       : '';
@@ -1201,8 +1376,6 @@ function renderModelsGrid() {
         <span class="model-card-current" title="${cur ? esc(cur) : 'No model assigned'}">${cur ? esc(cur) : 'None'}</span>
       </div>
       ${usedForHtml(key)}
-      ${thinkingNote}
-      ${thinkingRoleNote}
       <div class="model-chips">
         ${noneBtn}
         ${installedModels.length ? chips : '<span style="font-size:11px;color:var(--text-muted)">No models installed</span>'}
@@ -1261,7 +1434,7 @@ function renderModelsGrid() {
       </div>`;
   }
 
-  const cloudSection = visibleKeys.map((key) => {
+  const cloudSection = MODEL_KEYS.map((key) => {
     const cur = cloudAssignments[key] || '';
     const chips = availableCloudModels
       .map((m) => {

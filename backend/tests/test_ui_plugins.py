@@ -157,7 +157,7 @@ def test_chat_pipeline_uses_only_the_selected_memory_scope(tmp_path, monkeypatch
         scope = memory.plugin_memory_id("scope-owner", "plugin:sample:mode", "first")
         await memory.update_memory("scope-owner", {"enabled": True, "categories": {"Private": {"value": "global-only"}}})
         await memory.update_memory(scope, {"enabled": True, "categories": {"Context": {"value": "item-only"}}})
-        options = {"model": "test", "mode": "chat", "userId": "scope-owner", "thinkingMode": "off",
+        options = {"model": "test", "mode": "chat", "userId": "scope-owner",
                    "messages": [{"role": "user", "content": "Hello"}], "onChunk": lambda _chunk: None}
         await pipeline.run_pipeline({**options, "memoryUserId": scope})
         assert "item-only" in str(seen[-1]) and "global-only" not in str(seen[-1])

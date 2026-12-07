@@ -846,11 +846,9 @@
           <option value="ollama">Ollama</option>
           <option value="kasalix">Kasalix AI Engine</option>
         </select>
-        <label for="engineContext">Kasalix context size (tokens)</label>
-        <input class="apikeys-input" id="engineContext" type="number" min="512" max="131072" step="1" value="4096" />
-        <label for="engineMaxOutputTokens">Maximum output tokens</label>
-        <input class="apikeys-input" id="engineMaxOutputTokens" type="number" min="1" max="131071" step="1" placeholder="Use client setting" aria-describedby="engineMaxOutputHelp" />
-        <p id="engineMaxOutputHelp">Caps each reply. Leave blank to use the client setting or the 1,024-token default.</p>
+        <label for="engineContext">Default Kasalix context size (tokens)</label>
+        <input class="apikeys-input" id="engineContext" type="number" min="512" max="1048576" step="1" value="4096" aria-describedby="engineContextHelp" />
+        <p id="engineContextHelp">Used by models without a context override, up to 1,048,576 tokens and within the model's limit.</p>
         <p>Changes apply the next time you open the Server App.</p>
       </section>
       <section class="card engine-settings-card">
@@ -862,6 +860,34 @@
           <button type="button" class="btn btn-small btn-ghost" id="engineCheck">Check for updates</button>
           <button type="button" class="btn btn-small btn-primary" id="engineInstall">Download and install</button>
         </div>
+      </section>
+      <section class="card engine-settings-card">
+        <h3>Model acceleration</h3>
+        <div class="toggle-row">
+          <span id="engineMtpLabel">USE MTP when possible</span>
+          <button type="button" class="toggle" id="engineMtp" role="switch" aria-checked="false"
+            aria-labelledby="engineMtpLabel"><span class="toggle-knob"></span></button>
+        </div>
+        <p id="engineMtpError" role="status" hidden></p>
+      </section>
+      <section class="card engine-settings-card engine-model-settings">
+        <div class="engine-model-settings-header">
+          <div>
+            <h3>Advanced model settings</h3>
+            <p>Save a configuration for each model. Changes apply on the next Chat or Koding request that uses it.</p>
+          </div>
+          <button type="button" class="btn btn-small btn-ghost" id="engineRefreshModels">Refresh models</button>
+        </div>
+        <label for="engineTuningModel">Model</label>
+        <select class="ollama-setting-select" id="engineTuningModel" disabled></select>
+        <form id="engineModelSettingsForm" hidden>
+          <fieldset id="engineModelSettingsFields"></fieldset>
+          <div class="engine-actions">
+            <button type="submit" class="btn btn-small btn-primary" id="engineSaveModel">Save model settings</button>
+            <button type="button" class="btn btn-small btn-ghost" id="engineResetModel">Restore defaults</button>
+          </div>
+        </form>
+        <p id="engineModelSettingsStatus" role="status"></p>
       </section>
     </div>
   </div>

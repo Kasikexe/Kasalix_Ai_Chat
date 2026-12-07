@@ -1678,6 +1678,20 @@ button:focus-visible, .btn:focus-visible, .tab:focus-visible {
 .engine-settings-card .engine-checkbox { display: flex; align-items: center; gap: 8px; }
 .engine-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .engine-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+.engine-model-settings { grid-column: 1 / -1; min-width: 0; }
+.engine-model-settings-header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 8px; }
+.engine-model-settings-header p { margin-top: 4px; }
+#engineTuningModel { width: min(100%, 520px); }
+#engineModelSettingsFields { padding: 0; margin: 0 0 14px; border: 0; min-width: 0; }
+.engine-model-group { padding: 12px 0; border-top: 1px solid var(--border); }
+.engine-model-group h4 { margin: 0 0 8px; font-size: 13px; }
+.engine-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px 20px;
+}
+.engine-model-field { display: grid; align-content: start; gap: 4px; min-width: 0; }
+.engine-model-field input, .engine-model-field select { width: 100%; }
 #engineStartupChoice .engine-actions { justify-content: center; margin: 12px 0; }
 body[data-engine="kasalix"] [data-view="ollama"],
 body[data-engine="kasalix"] [data-provider="ollama-cloud"],

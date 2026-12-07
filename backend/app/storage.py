@@ -14,6 +14,7 @@ from typing import Any
 from .config import get_data_dir, generate_id, truncate
 from .logger import error as log_error
 from .models import Conversation, Message
+from .services.session_log import restore_tool_history
 
 DEBOUNCE_MS = 500
 
@@ -94,8 +95,11 @@ async def _load() -> None:
                 conv = _migrate(v)
                 if conv is not None:
                     cleaned[k] = conv
+            restored_history = await asyncio.to_thread(restore_tool_history, cleaned)
             _conversations.clear()
             _conversations.update(cleaned)
+            if restored_history:
+                _debounced_save()
         except FileNotFoundError:
             pass
         except Exception as e:  # noqa: BLE001
@@ -161,13 +165,16 @@ async def update_conversation(
     id: str,
     owner_id: str,
     updates: dict[str, Any],
+    *,
+    touch: bool = True,
 ) -> Conversation | None:
     await _load()
     conv = _conversations.get(id)
     if conv is None or conv.get("ownerId") != owner_id:
         return None
     conv.update(updates)
-    conv["updatedAt"] = time.time() * 1000
+    if touch:
+        conv["updatedAt"] = time.time() * 1000
     _debounced_save()
     return conv
 
@@ -182,14 +189,17 @@ async def delete_conversation(id: str, owner_id: str) -> bool:
     return True
 
 
-async def add_message(conversation_id: str, owner_id: str, message: Message) -> Conversation | None:
+async def add_message(conversation_id: str, owner_id: str, message: Message, *, replace_from: int | None = None) -> Conversation | None:
     await _load()
     conv = _conversations.get(conversation_id)
     if conv is None or conv.get("ownerId") != owner_id:
         return None
 
     message = {**message, "timestamp": time.time() * 1000}
-    conv["messages"].append(message)
+    if replace_from is None:
+        conv["messages"].append(message)
+    else:
+        conv["messages"][replace_from:] = [message]
     conv["updatedAt"] = time.time() * 1000
 
     if (

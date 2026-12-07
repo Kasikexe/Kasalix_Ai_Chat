@@ -20,6 +20,7 @@ interface SidebarProps {
  onSwitchUser: () => void;
  onUserSettings?: () => void;
  mode: ConversationMode;
+ remoteKoding?: boolean;
  onModeChange: (mode: ConversationMode) => void;
  pluginModes: PluginMode[];
  selectedPluginModeId: string | null;
@@ -47,7 +48,7 @@ function getInitials(title: string): string {
 
 export function Sidebar({
  conversations, activeId, onSelect, onCreate, onDelete, onRename,
- isOpen, onClose, user, onSwitchUser, onUserSettings, mode, onModeChange, pluginModes, selectedPluginModeId, onPluginModeChange, loading = false,
+ isOpen, onClose, user, onSwitchUser, onUserSettings, mode, remoteKoding = false, onModeChange, pluginModes, selectedPluginModeId, onPluginModeChange, loading = false,
 }: SidebarProps) {
  const { toast } = useToast();
  const [editingId, setEditingId] = useState<string | null>(null);
@@ -56,9 +57,8 @@ export function Sidebar({
  const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
  const inputRef = useRef<HTMLInputElement>(null);
  const isMobile = useIsMobile();
- // Agent mode is disabled on the web — only available in the desktop app
  const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI?.isElectron;
- const isWebBlocked = !isElectron;
+ const isWebBlocked = !isElectron && !remoteKoding;
 
  // Extract project name from workspace path
  const getProjectName = (wsPath?: string): string => {
@@ -207,7 +207,7 @@ export function Sidebar({
  ? 'text-gray-600 cursor-not-allowed opacity-50'
  : 'text-gray-400 hover:text-gray-200'
  }`}
- title={isWebBlocked ? 'Available in the desktop app — download below' : 'Agent mode'}
+ title={isWebBlocked ? 'Available in the desktop and Android apps' : remoteKoding ? 'Remote Koding' : 'Agent mode'}
  >
  <Wrench size={14} />
  Koding
@@ -219,20 +219,20 @@ export function Sidebar({
 
  {pluginModes.length > 0 && <div className="mx-3 mt-2 grid grid-cols-2 gap-1">
  {pluginModes.map((pluginMode) => (
-   <button key={pluginMode.id} type="button" disabled={isWebBlocked && pluginMode.baseMode === 'agent'}
+   <button key={pluginMode.id} type="button" disabled={!isElectron && pluginMode.baseMode === 'agent'}
      onClick={() => onPluginModeChange(pluginMode)}
      className={`truncate rounded-md border px-2 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${selectedPluginModeId === pluginMode.id ? 'border-blue-400/50 bg-blue-900/40 text-white' : 'border-gray-700 text-gray-400 hover:bg-gray-800 hover:text-gray-200'}`}
      title={pluginMode.name}>{pluginMode.name}</button>
  ))}
  </div>}
 
- <button
+ {!(remoteKoding && mode === 'agent') && <button
  onClick={onCreate}
  className="mx-3 mt-2 flex items-center gap-2 px-3 py-2.5 bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors border border-gray-700 text-sm"
  >
  <Plus size={16} />
  <span>{mode === 'agent' ? 'New agent session' : 'New chat'}</span>
- </button>
+ </button>}
 
  {/* Search */}
  <div className="mx-3 mt-2 mb-2 relative">
@@ -251,6 +251,7 @@ export function Sidebar({
  const q = searchQuery.toLowerCase().trim();
  const filtered = conversations.filter((c) => {
  if ((c.mode || 'chat') !== mode) return false;
+ if (remoteKoding && mode === 'agent' && (!c.workspacePath || c.pluginModeId)) return false;
  if (selectedPluginModeId ? c.pluginModeId !== selectedPluginModeId : !!c.pluginModeId && pluginModes.some((item) => item.id === c.pluginModeId)) return false;
  if (!q) return true;
  if (c.title.toLowerCase().includes(q)) return true;

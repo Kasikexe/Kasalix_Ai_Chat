@@ -7,10 +7,36 @@ constructors) so the API payload stays byte-compatible.
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 Role = Literal["user", "assistant", "system"]
 ConversationMode = Literal["chat", "agent"]
+
+
+class ContextUsage(TypedDict):
+    usedTokens: int
+    limitTokens: int
+    promptTokens: int
+    generatedTokens: int
+
+
+class PromptCache(TypedDict):
+    cachedTokens: int
+    uncachedTokens: int
+    hitRate: float
+
+
+class EngineUsage(TypedDict):
+    contextUsage: ContextUsage
+    promptCache: NotRequired[PromptCache]
+    sessionPromptCache: NotRequired[PromptCache]
+
+
+class ToolActivity(TypedDict):
+    type: Literal["tool"]
+    tool: str
+    args: str
+    status: Literal["running", "done", "error"]
 
 
 class Message(TypedDict, total=False):
@@ -21,11 +47,25 @@ class Message(TypedDict, total=False):
     # Pages a web search actually used for this reply ({title, url}), shown by
     # the clients as source links under the answer.
     sources: list[dict[str, str]]
+    engineUsage: EngineUsage
+    timeline: list[ToolActivity]
+    durationMs: int
+    tokensPerSecond: float
+    evalCount: int
+    generatedBy: str
+    modelSource: str
 
 
 class AgentResumeState(TypedDict, total=False):
     history: list[dict[str, str]]
     pendingPlan: str
+
+
+class RemoteKodingRun(TypedDict, total=False):
+    status: str
+    startedAt: int
+    finishedAt: int
+    error: str
 
 
 class Conversation(TypedDict, total=False):
@@ -38,6 +78,8 @@ class Conversation(TypedDict, total=False):
     pluginSelection: dict[str, str]
     workspacePath: str | None
     agentState: AgentResumeState | None
+    remoteRuns: dict[str, RemoteKodingRun]
+    sessionPromptCache: PromptCache
     ownerId: str
     createdAt: float
     updatedAt: float

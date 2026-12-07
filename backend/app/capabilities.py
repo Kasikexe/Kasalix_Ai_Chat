@@ -312,7 +312,13 @@ def _fallback_thinking(model: str) -> bool:
 
 async def get_model_capabilities(model: str) -> dict[str, bool | None]:
     if uses_kasalix_engine():
-        return {"thinking": await _kasalix_thinking(model), "tools": False}
+        try:
+            entry = next((item for item in await kasalix_client.get_models() if item["name"] == model), {})
+        except (kasalix_client.EngineError, ValueError):
+            entry = {}
+        # Modalities describe the model family. supportsImages also checks that
+        # its vision projector is available on this Engine installation.
+        return {"thinking": entry.get("supportsThinking"), "tools": False, "vision": entry.get("supportsImages") is True}
     cached = _caps_cache.get(model)
     if cached:
         return cached

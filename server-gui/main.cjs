@@ -5,7 +5,7 @@ const os = require('os');
 const { spawn, exec, execSync } = require('child_process');
 const net = require('net');
 const { pipeline } = require('node:stream/promises');
-const { makeEngineManager } = require('./kasalix-engine.cjs');
+const { makeEngineManager, modelSettingsFile } = require('./kasalix-engine.cjs');
 
 // ─── Paths (resolved at runtime) ─────────────────────────────────
 // Resources resolve to: packaged → process.resourcesPath, dev → project root
@@ -15,6 +15,7 @@ const RESOURCES_DIR = app.isPackaged
 
 const BACKEND_DIR = path.join(RESOURCES_DIR, 'backend');
 const CERTS_DIR = path.join(RESOURCES_DIR, 'certs');
+const GUI_SETTINGS_FILE = path.join(app.getPath('userData'), 'gui-settings.json');
 
 // ─── Stable data location ────────────────────────────────────────
 // The backend writes its runtime data (accounts, conversations, speed tests,
@@ -403,7 +404,7 @@ function resolveBackendCommand() {
 }
 
 // ─── Server Management ───────────────────────────────────────────
-async function startServer(httpMode, context, maxOutputTokens) {
+async function startServer(httpMode, context) {
   if (serverProcess) {
     return { success: false, error: 'Server already running' };
   }
@@ -518,8 +519,9 @@ async function startServer(httpMode, context, maxOutputTokens) {
     DATA_DIR,
     GENERATED_IMAGES_DIR,
     KASALIX_LOCAL_ENGINE: activeEngine,
-    KASALIX_ENGINE_CONTEXT: String(Number.isInteger(context) && context >= 512 && context <= 131072 ? context : 4096),
-    KASALIX_ENGINE_MAX_OUTPUT_TOKENS: String(Number.isInteger(maxOutputTokens) && maxOutputTokens >= 1 && maxOutputTokens <= 131071 ? maxOutputTokens : 0),
+    KASALIX_ENGINE_CONTEXT: String(Number.isInteger(context) && context >= 512 ? Math.min(context, 1_048_576) : 4096),
+    KASALIX_SERVER_GUI_SETTINGS: GUI_SETTINGS_FILE,
+    KASALIX_ENGINE_MODEL_SETTINGS: path.join(app.getPath('userData'), modelSettingsFile),
   };
 
   // Add SSL cert paths if using HTTPS
@@ -754,11 +756,13 @@ async function downloadDockerDesktopInstaller() {
 // ─── IPC Handlers ────────────────────────────────────────────────
 function setupIPC() {
   engineManager = makeEngineManager(app.getPath('userData'), electronNet);
-  const engineAction = (action) => async () => {
-    try { return await action(); }
+  const engineAction = (action) => async (_event, ...args) => {
+    try { return await action(...args); }
     catch (error) { return { success: false, error: error.message }; }
   };
   ipcMain.handle('engine-status', engineAction(engineManager.status));
+  ipcMain.handle('engine-model-settings', engineAction(engineManager.getModelSettings));
+  ipcMain.handle('engine-save-model-settings', engineAction(engineManager.saveModelSettings));
   ipcMain.handle('engine-release', engineAction(engineManager.updateInfo));
   ipcMain.handle('engine-download', engineAction(() => engineManager.prepare(false)));
   ipcMain.handle('engine-install', engineAction(() => engineManager.prepare(true)));
@@ -782,10 +786,10 @@ function setupIPC() {
   });
 
   // Server control
-  ipcMain.handle('server-start', async (_event, httpMode, context, maxOutputTokens) => {
+  ipcMain.handle('server-start', async (_event, httpMode, context) => {
     if (serverStarting) return { success: false, error: 'The server is already starting.' };
     serverStarting = true;
-    try { return await startServer(httpMode, context, maxOutputTokens); }
+    try { return await startServer(httpMode, context); }
     finally { serverStarting = false; }
   });
 
@@ -1151,20 +1155,21 @@ function setupIPC() {
 
 
   // ─── GUI Settings Persistence ────────────────────
-  const SETTINGS_FILE = path.join(app.getPath('userData'), 'gui-settings.json');
-
   ipcMain.handle('save-gui-settings', async (_event, settings) => {
+    const temporary = GUI_SETTINGS_FILE + '.tmp';
     try {
-      fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf-8');
+      fs.writeFileSync(temporary, JSON.stringify(settings, null, 2), 'utf-8');
+      fs.renameSync(temporary, GUI_SETTINGS_FILE);
       return { success: true };
     } catch (err) {
+      try { fs.rmSync(temporary, { force: true }); } catch { /* Leave the existing settings intact. */ }
       return { success: false, error: err.message };
     }
   });
 
   ipcMain.handle('load-gui-settings', async () => {
     try {
-      const data = fs.readFileSync(SETTINGS_FILE, 'utf-8');
+      const data = fs.readFileSync(GUI_SETTINGS_FILE, 'utf-8');
       return JSON.parse(data);
     } catch {
       return null; // No saved settings yet

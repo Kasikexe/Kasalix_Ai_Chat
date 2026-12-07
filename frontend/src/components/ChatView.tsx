@@ -1,17 +1,25 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useChat } from '../hooks/useChat';
+import type { ModelReasoningChoice } from '../hooks/useModelReasoning';
 import { ChatWindow } from './ChatWindow';
 import { InputBar } from './InputBar';
+import { ModelReasoningControl } from './ModelReasoningControl';
 import { PluginMemory } from './PluginMemory';
-import type { Message, PluginMode } from '../types';
+import type { LiveConversationRun, Message, OllamaModel, PluginMode, PromptCache } from '../types';
 
 interface Props {
  pluginMode?: PluginMode | null;
  pluginSelection?: { id: string; label: string; memory?: 'none' | 'per-item' };
  initialMessages: Message[];
  conversationId?: string;
+ revision?: number;
+ liveRun?: LiveConversationRun | null;
+ sessionPromptCache?: PromptCache;
  model: string;
- thinkingEnabled?: boolean;
+ isKasalix: boolean;
+ chatModel: OllamaModel;
+ reasoning: ModelReasoningChoice;
+ userId: string;
  onMessageSent: () => void;
  onConversationCreated: (id: string) => void;
  searchQuery?: string;
@@ -25,10 +33,12 @@ interface Props {
 }
 
 export function ChatView({
- initialMessages, conversationId, model, thinkingEnabled = false, onMessageSent, onConversationCreated,
+ initialMessages, conversationId, revision, liveRun, sessionPromptCache, model, isKasalix, chatModel, reasoning, userId, onMessageSent, onConversationCreated,
  searchQuery, onSearchChange, onSearchNext, onSearchPrev, onForkConversation, onConversationUpdate, onConversationStarted, pluginMode, pluginSelection,
-}: Props) {  const { messages, isStreaming, sendMessage, regenerate, editMessage, deleteMessage, stopGeneration, conversationId: convId, currentStage, liveDuration, liveTps } = useChat(
- model, initialMessages, conversationId, thinkingEnabled, 'chat', undefined, onConversationUpdate, false, false, undefined, undefined, undefined, undefined, onConversationStarted, undefined, undefined, undefined, undefined, pluginMode?.id
+}: Props) {
+ const { selection, select } = reasoning;
+ const { messages, isStreaming, isSettling, error, sendMessage, regenerate, editMessage, deleteMessage, stopGeneration, conversationId: convId, currentStage, liveDuration, liveTps, engineUsage } = useChat(
+ model, userId, initialMessages, conversationId, 'chat', undefined, onConversationUpdate, false, false, undefined, undefined, undefined, undefined, onConversationStarted, undefined, undefined, undefined, undefined, pluginMode?.id, selection, isKasalix, { revision, liveRun }
  );
 
  // Multi-message selection state
@@ -139,7 +149,14 @@ export function ChatView({
  selectable={selectMode}
  onFork={selectMode ? undefined : handleFork}
  />
- <InputBar onSend={handleSend} onStop={stopGeneration} isStreaming={isStreaming} draftKey={conversationId ?? pluginMode?.id ?? 'new'} />
+ {error && <p role="status" className="px-4 py-2 text-xs text-amber-300">{error}</p>}
+ <InputBar
+ onSend={handleSend} onStop={stopGeneration} isStreaming={isStreaming} disabled={isSettling}
+ draftKey={conversationId ?? pluginMode?.id ?? 'new'}
+ toolbarEnd={chatModel.name && <ModelReasoningControl key={chatModel.name} model={chatModel} selection={selection} contextUsage={engineUsage?.contextUsage} usagePending={isKasalix && isStreaming} onChange={select} />}
+ promptCache={isStreaming || isSettling ? engineUsage?.sessionPromptCache ?? sessionPromptCache : sessionPromptCache}
+ usagePending={isKasalix && isStreaming}
+ />
  </>
  );
 }

@@ -8,10 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
+
+from .models import EngineUsage
 
 if TYPE_CHECKING:
     from .ollama_client import StreamOptions
@@ -99,8 +102,43 @@ def _thinking_capability(entry: dict) -> bool | None:
 
 async def get_models() -> list[dict]:
     async with _connect() as (client, _):
+        profiles = _model_profiles()
         return [{**m, "name": m["id"], "model": m["id"], "size": m.get("bytes", 0),
+                 "supportsImages": m.get("supportsImages") is True
+                 and profiles.get(m["id"], {}).get("vision") is not False,
                  "provider": "kasalix", "supportsThinking": _thinking_capability(m)} for m in await _models(client)]
+
+
+def _model_profiles() -> dict:
+    settings_path = os.environ.get("KASALIX_ENGINE_MODEL_SETTINGS")
+    if not settings_path:
+        return {}
+    try:
+        profiles = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {key: value for key, value in profiles.items() if isinstance(value, dict)} if isinstance(profiles, dict) else {}
+
+
+def _requested_context(entry: dict, configured: int) -> int:
+    limit = entry.get("maxContext")
+    limit = limit if type(limit) is int and limit > 0 else 131_072
+    return max(min(512, limit), min(configured, limit))
+
+
+async def context_window(model: str, configured: int) -> int:
+    """Use the loaded context for this model or the size its next load will request."""
+    configured = _model_profiles().get(model, {}).get("context", configured)
+    async with _connect() as (client, state):
+        loaded = state.get("model") or {}
+        if loaded.get("id") == model:
+            requested = _requested_context(loaded, configured)
+            active = state.get("activeContext")
+            if state.get("context") == requested and type(active) is int and active > 0:
+                return active
+            return requested
+        entry = next((entry for entry in await _models(client) if entry["id"] == model), {})
+        return _requested_context(entry, configured)
 
 
 async def supports_thinking(model: str) -> bool | None:
@@ -147,14 +185,75 @@ def _messages(messages: list[dict], vision: bool) -> list[dict]:
     return ([{"role": "system", "content": "\n\n".join(instructions)}] if instructions else []) + result
 
 
-async def _ready(client: httpx.AsyncClient, state: dict, model: str, context: int, vision: bool) -> dict:
+def _preferred_mtp(entry: dict, status: dict, edit_draft: bool | None = None) -> bool | None:
+    settings_path = os.environ.get("KASALIX_SERVER_GUI_SETTINGS")
+    if not settings_path or entry.get("supportsMtp") is not True:
+        return None
+    try:
+        settings = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(settings, dict) or settings.get("engineUseMtp") is not True:
+        return False
+    if edit_draft is not None:
+        return not edit_draft
+    # Match the Engine's Edit Draft selection so a model can still load when
+    # its existing or default drafting mode conflicts with MTP.
+    if (status.get("model") or {}).get("id") == entry["id"]:
+        return status.get("editDraft") is not True
+    return not (entry.get("supportsEditDraft") is True and status.get("defaultEditDraft") is True)
+
+
+def _selection(entry: dict, state: dict, messages: list[dict], context: int, profile: dict | None) -> dict:
+    model = entry["id"]
+    same_model = (state.get("model") or {}).get("id") == model
+    has_images = any(message.get("images") for message in messages)
+    profile_settings = profile or {}
+    keep_vision = profile is None and same_model and state.get("vision")
+    vision = bool(entry.get("supportsImages") and profile_settings.get(
+        "vision", has_images or keep_vision,
+    ))
+    if has_images and entry.get("supportsImages") and not vision:
+        raise EngineError("Enable vision for this model in Kasalix Engine Settings to use image attachments.")
+    selection = {"model": model, "context": _requested_context(entry, profile_settings.get("context", context)),
+                 "vision": vision}
+    mtp = profile_settings.get("mtp") if entry.get("supportsMtp") is True else None
+    edit_draft = profile_settings.get("editDraft") if entry.get("supportsEditDraft") is True else None
+    if edit_draft is None and profile is not None:
+        edit_draft = bool(entry.get("supportsEditDraft") and state.get("defaultEditDraft") and mtp is not True)
+    if mtp is None:
+        mtp = _preferred_mtp(entry, state, edit_draft)
+        if mtp is None and profile is not None and entry.get("supportsMtp"):
+            mtp = False
+    if edit_draft is True:
+        mtp = False
+    if mtp is not None:
+        selection["mtp"] = mtp
+    if edit_draft is not None:
+        selection["editDraft"] = edit_draft
+    if profile is not None:
+        supported = entry.get("tuningOptions")
+        tuning = profile.get("tuning", {})
+        if isinstance(supported, list):
+            selection["tuning"] = {key: value for key, value in tuning.items() if key in supported}
+        elif tuning:
+            raise EngineError("Update Kasalix AI Engine to use saved advanced model settings.")
+    return selection
+
+
+async def _ready(client: httpx.AsyncClient, state: dict, selection: dict) -> dict:
     instance = state["instanceId"]
-    desired = lambda s: ((s.get("model") or {}).get("id") == model
-                         and s.get("context") == context and bool(s.get("vision")) == vision)
+
+    def desired(status: dict) -> bool:
+        if (status.get("model") or {}).get("id") != selection["model"]:
+            return False
+        applied = {"vision": False, "mtp": False, "editDraft": False, "tuning": {}, **status}
+        return all(applied.get(key) == value for key, value in selection.items() if key != "model")
+
     if state.get("generating") or (state.get("phase") == "loading" and not desired(state)):
         raise EngineError("Kasalix AI Engine is busy with another request. Try again when it finishes.")
     if not desired(state) or state.get("phase") not in ("ready", "loading"):
-        response = await client.post("/api/model", json={"model": model, "context": context, "vision": vision}, timeout=10)
+        response = await client.post("/api/model", json=selection, timeout=10)
         await _check(response)
         state = await _status(client, instance)
     try:
@@ -170,12 +269,54 @@ async def _ready(client: httpx.AsyncClient, state: dict, model: str, context: in
         raise EngineError("Kasalix AI Engine did not finish loading the model in time.") from error
 
 
+def _reply_usage(event: dict) -> EngineUsage | None:
+    context = event.get("contextUsage")
+    keys = ("usedTokens", "limitTokens", "promptTokens", "generatedTokens")
+    if not isinstance(context, dict) or any(type(context.get(key)) is not int or context[key] < 0 for key in keys):
+        return None
+    if context["limitTokens"] == 0:
+        return None
+    usage: EngineUsage = {"contextUsage": {key: context[key] for key in keys}}
+    cache = event.get("promptCache")
+    if isinstance(cache, dict):
+        cached, uncached, rate = cache.get("cachedTokens"), cache.get("uncachedTokens"), cache.get("hitRate")
+        if (type(cached) is int and cached >= 0 and type(uncached) is int and uncached >= 0
+                and type(rate) in (int, float) and 0 <= rate <= 1):
+            usage["promptCache"] = {"cachedTokens": cached, "uncachedTokens": uncached, "hitRate": rate}
+    return usage
+
+
+def _usage_progress(event: dict, context_limit: int) -> EngineUsage | None:
+    progress = event.get("prompt_progress")
+    timing = event.get("timings")
+    if isinstance(progress, dict):
+        prompt, cached = progress.get("total"), progress.get("cache")
+        generated = 0
+    elif isinstance(timing, dict):
+        cached, read, generated = timing.get("cache_n"), timing.get("prompt_n"), timing.get("predicted_n")
+        if type(cached) is not int or type(read) is not int or read < 0:
+            return None
+        prompt = cached + read
+    else:
+        return None
+    if (type(prompt) is not int or prompt <= 0 or type(cached) is not int or not 0 <= cached <= prompt
+            or type(generated) is not int or generated < 0):
+        return None
+    return {
+        "contextUsage": {"usedTokens": prompt + generated, "limitTokens": context_limit,
+                         "promptTokens": prompt, "generatedTokens": generated},
+        "promptCache": {"cachedTokens": cached, "uncachedTokens": prompt - cached, "hitRate": cached / prompt},
+    }
+
+
 async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptions, context: int) -> dict:
     request_id = uuid4().hex
     target: tuple[httpx.AsyncClient, str] | None = None
     chunks: list[str] = []
     metrics = {"eval_count": 0, "eval_duration_ns": 0}
     finish_reason = None
+    if opts.on_usage:
+        opts.on_usage(None, True)
 
     async def run() -> None:
         nonlocal target, finish_reason
@@ -183,26 +324,30 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
             entry = next((m for m in await _models(client) if m["id"] == model), None)
             if entry is None:
                 raise EngineError("Choose an available Kasalix model. Add GGUF models in the engine app.")
-            # Keep vision enabled for subsequent text turns in the same session.
-            vision = bool(entry.get("supportsImages") and (any(m.get("images") for m in messages)
-                          or ((status.get("model") or {}).get("id") == model and status.get("vision"))))
-            wire_messages = _messages(messages, vision)
-            status = await _ready(client, status, model, context, vision)
+            profile = _model_profiles().get(model)
+            selection = _selection(entry, status, messages, context, profile)
+            wire_messages = _messages(messages, selection["vision"])
+            status = await _ready(client, status, selection)
+            generation = profile or {}
             loaded_model = status["model"]
+            efforts = loaded_model.get("reasoningEfforts", entry.get("reasoningEfforts"))
+            effort = opts.reasoning_effort if isinstance(efforts, list) and opts.reasoning_effort in efforts else None
             reports_thinking = "supportsThinking" in entry or "supportsThinking" in loaded_model
             thinking = _thinking_capability(loaded_model)
             if thinking is None:
                 thinking = _thinking_capability(entry)
-            if opts.think is True and thinking is None and reports_thinking:
+            if effort is None and opts.think is True and thinking is None and reports_thinking:
                 thinking = await _probe_thinking(client, model)
-            # A configured server maximum also supplies the default for clients without a limit.
-            configured = os.environ.get("KASALIX_ENGINE_MAX_OUTPUT_TOKENS", "")
-            maximum = int(configured) if re.fullmatch(r"[1-9][0-9]{0,5}", configured) else None
-            requested = opts.max_tokens if type(opts.max_tokens) is int and opts.max_tokens > 0 else maximum or 1024
-            max_output = max(1, min(requested, maximum or requested, status["activeContext"] - 1))
             body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
-                    "max_tokens": max_output, "cache_prompt": True}
-            if thinking is not False:
+                    "cache_prompt": generation.get("cache_prompt", True)}
+            if opts.conversation_id:
+                body["conversationId"] = opts.conversation_id
+                if opts.on_usage:
+                    # The engine relays native progress and timing chunks from llama-server.
+                    body.update(return_progress=True, timings_per_token=True)
+            if effort is not None:
+                body["reasoning_effort"] = effort
+            elif thinking is not False:
                 # Older engines accept the flag but do not expose capability metadata.
                 can_enable_thinking = thinking is True or not reports_thinking
                 body["chat_template_kwargs"] = {"enable_thinking": opts.think is True and can_enable_thinking}
@@ -212,12 +357,14 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
                 }}
             elif opts.output_format == "json":
                 body["response_format"] = {"type": "json_object"}
-            if opts.temperature is not None:
-                body["temperature"] = opts.temperature
-            if opts.top_p is not None:
-                body["top_p"] = opts.top_p
+            for key, default in (("temperature", opts.temperature), ("top_p", opts.top_p)):
+                value = generation.get(key, default)
+                if value is not None:
+                    body[key] = value
             await _status(client, status["instanceId"])
             target = (client, status["instanceId"])
+            usage = None
+            last_progress_at = float("-inf")
             async with client.stream("POST", "/v1/chat/completions", json=body) as response:
                 await _check(response)
                 async for line in response.aiter_lines():
@@ -225,12 +372,28 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        if opts.on_usage and usage is not None and not (opts.signal and opts.signal.is_set()):
+                            opts.on_usage(usage, True)
+                        if opts.on_metrics and metrics["eval_count"] > 0:
+                            opts.on_metrics(metrics.copy())
                         return
                     if not data:
                         continue
                     event = json.loads(data)
                     if event.get("error"):
                         raise EngineError(_error(event, "Kasalix AI Engine ended the request with an error."))
+                    if opts.on_usage and opts.conversation_id:
+                        if event.get("requestId") == request_id and event.get("conversationId") == opts.conversation_id:
+                            usage = _reply_usage(event) or usage
+                        # Native events are already scoped to this HTTP stream. Reject conflicting echoes.
+                        now = monotonic()
+                        if (usage is None and now - last_progress_at >= 1
+                                and event.get("requestId", request_id) == request_id
+                                and event.get("conversationId", opts.conversation_id) == opts.conversation_id
+                                and not (opts.signal and opts.signal.is_set())):
+                            if progress := _usage_progress(event, status["activeContext"]):
+                                opts.on_usage(progress, False)
+                                last_progress_at = now
                     for choice in event.get("choices", []):
                         delta = choice.get("delta") or {}
                         if reasoning := delta.get("reasoning_content"):
@@ -244,8 +407,6 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
                     if timing := event.get("timings"):
                         metrics.update(eval_count=int(timing.get("predicted_n") or 0),
                                        eval_duration_ns=int((timing.get("predicted_ms") or 0) * 1_000_000))
-                        if opts.on_metrics:
-                            opts.on_metrics(metrics.copy())
             raise EngineError("Kasalix AI Engine closed the response before it finished. Try again to reconnect.")
 
     async def stop() -> None:

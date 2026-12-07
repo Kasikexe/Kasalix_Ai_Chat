@@ -10,11 +10,10 @@ import os
 from .config import uses_kasalix_engine
 from .settings_store import read_settings_cached
 
-ASSIGNMENT_KEYS = ["chat", "chat_thinking", "code", "vision", "extraction", "search"]
+ASSIGNMENT_KEYS = ["chat", "code", "vision", "extraction", "search"]
 
 ASSIGNMENT_LABELS = {
     "chat": "Chat",
-    "chat_thinking": "Chat (Thinking)",
     "code": "Code Generation",
     "vision": "Vision Analysis",
     "extraction": "Memory Extraction",
@@ -23,7 +22,6 @@ ASSIGNMENT_LABELS = {
 
 ASSIGNMENT_ICONS = {
     "chat": "\U0001f4ac",
-    "chat_thinking": "\U0001f9e0",
     "code": "\U0001f4bb",
     "vision": "\U0001f441\ufe0f",
     "extraction": "\U0001f9e0",
@@ -32,7 +30,6 @@ ASSIGNMENT_ICONS = {
 
 DEFAULTS = {
     "chat": "qwen3:4b",
-    "chat_thinking": "qwen3:4b",
     "code": "qwen2.5-coder:7b",
     "vision": "qwen2.5vl:3b",
     "extraction": "qwen2.5:3b",
@@ -46,12 +43,8 @@ DEFAULTS = {
 MODEL_USAGE_DESCRIPTIONS: dict[str, list[str]] = {
     "chat": [
         "Regular chatting — Chat mode, and Koding narration/final answers",
-        "Thinking ON — used directly when this model supports thinking",
+        "Chat reasoning levels, when supported by this model",
         "Conversation titles (auto-generated from the first message)",
-    ],
-    "chat_thinking": [
-        "Thinking ON — only when the Chat model itself can't think",
-        "Unused when Chat supports thinking (the toggle flips a flag on it)",
     ],
     "code": [
         "Koding (agent) mode — the autonomous multi-tool loop",
@@ -74,7 +67,6 @@ MODEL_USAGE_DESCRIPTIONS: dict[str, list[str]] = {
 # Env-var names for legacy backward compatibility
 ENV_MAP = {
     "chat": "CHAT_MODEL",
-    "chat_thinking": "CHAT_THINKING_MODEL",
     "code": "CODE_MODEL",
     "vision": "VISION_MODEL",
     "extraction": "EXTRACTOR_MODEL",
@@ -94,12 +86,12 @@ async def get_kasalix_assignments(settings: dict) -> dict[str, str]:
         models = []
     names = {model["name"] for model in models}
     vision_names = {model["name"] for model in models if model.get("supportsImages")}
-    chat = saved.get("chat")
+    chat = saved.get("chat", saved.get("chat_thinking"))
     default = chat if isinstance(chat, str) and chat in names else models[0]["name"] if models else ""
     vision = next((model["name"] for model in models if model.get("supportsImages")), "")
     assignments = {}
     for category in ASSIGNMENT_KEYS:
-        model = saved.get(category)
+        model = chat if category == "chat" else saved.get(category)
         available = vision_names if category == "vision" else names
         assignments[category] = (model if isinstance(model, str) and (not model or model in available)
                                  else vision if category == "vision" else default)

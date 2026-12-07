@@ -30,7 +30,8 @@ from .agent_protocol import native_tool_schemas, normalize_native_calls, normali
 from .game_harness import HARNESS_SOURCE
 from .logger import error as log_error, info as log_info, warn as log_warn
 from .model_assignments import get_resolved_model
-from .ollama_client import OllamaError, StreamOptions, stream_chat, stream_chat_with_tools
+from .models import ContextUsage, EngineUsage
+from .ollama_client import OllamaError, StreamOptions, coding_context_window, stream_chat, stream_chat_with_tools
 from .services.project_rules import (
     read_agent_memory,
     read_project_config,
@@ -222,7 +223,6 @@ MAX_SEARCH_MATCHES = 50
 MAX_ITERATIONS = 15                # loop guard (default; auto-extends on progress)
 MAX_ITERATIONS_HARD_CAP = 120      # absolute ceiling — runaway protection
 PROGRESS_WINDOW = 6                # iterations evaluated when deciding to extend
-MAX_HISTORY = 40                   # bounded tool-loop history
 GAME_VERIFY_CAP = 8                # automatic headless game replays per run
 
 
@@ -342,6 +342,9 @@ async def stream_chat_with_retry(
                     top_p=opts.get("top_p"),
                     max_tokens=opts.get("max_tokens"),
                     think=opts.get("think"),
+                    reasoning_effort=opts.get("reasoning_effort"),
+                    conversation_id=opts.get("conversation_id"),
+                    on_usage=opts.get("on_usage"),
                     on_thinking=thinking_tap,
                     base_url=opts.get("cloudEndpoint") or None,
                     api_key=opts.get("cloudApiKey") or None,
@@ -404,7 +407,8 @@ async def stream_chat_with_retry(
                                 opts["roundMeta"]["structuredFinal"] = True
             if mode == "text":
                 stream_options.output_format = None
-                legacy_prompt = build_system_prompt(opts.get("workspacePath") or "workspace", opts.get("userName") or "a user", opts.get("autoApply") is True)
+                legacy_prompt = build_system_prompt(opts.get("workspacePath") or "workspace", opts.get("userName") or "a user",
+                                                    opts.get("autoApply") is True, allow_browser=not opts.get("remoteKoding"))
                 await stream_chat(opts["model"], [*messages, {"role": "system", "content": legacy_prompt}], content_tap, stream_options)
             out = "".join(buffered)
             for c in buffered:
@@ -455,15 +459,44 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
-MAX_CONTEXT_TOKENS = 16000
-
 # [image:data:...] markers carry base64 screenshots — they are NOT text tokens
 # (Ollama receives them via the images array), so pruning must never truncate
 # or count them as content.
 _IMAGE_MARKER_RE = re.compile(r"\[image:data:image/[^;\]]+;base64,[^\]]+\]")
 
 
-def prune_to_budget(msgs: list[dict[str, str]]) -> dict[str, Any]:
+def estimate_prompt_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(estimate_tokens(_IMAGE_MARKER_RE.sub("", message.get("content") or "")) for message in messages)
+
+
+def compaction_percent(settings: Any) -> int:
+    value = settings.get("contextCompactionPercent") if isinstance(settings, dict) else None
+    return max(10, min(80, (value // 10) * 10)) if type(value) is int else 80
+
+
+def compaction_budget(prompt_estimate: int, context_limit: int | None, percent: int,
+                      previous: tuple[ContextUsage, int] | None = None) -> int | None:
+    """Return a pruning target in estimated text tokens when context crosses the threshold."""
+    used = 0
+    tokens_per_estimate = 1.0
+    if previous:
+        usage, sent_estimate = previous
+        context_limit = usage["limitTokens"]
+        used = usage["usedTokens"]
+        if usage["promptTokens"] > 0 and sent_estimate > 0:
+            tokens_per_estimate = usage["promptTokens"] / sent_estimate
+    if not context_limit:
+        return None
+    threshold = context_limit * percent // 100
+    predicted = prompt_estimate * tokens_per_estimate
+    if used < threshold and predicted < threshold:
+        return None
+    # Leave room for fresh tool results and the next generation. The prior
+    # round can cross the threshold from output tokens, even with a small prompt.
+    return max(1, int(min(threshold, predicted) * 0.9 / tokens_per_estimate))
+
+
+def prune_to_budget(msgs: list[dict[str, str]], budget: int) -> dict[str, Any]:
     # Split image markers out of every message first: prune the TEXT only,
     # then re-attach markers to whatever survives.
     work: list[dict[str, Any]] = []
@@ -485,8 +518,10 @@ def prune_to_budget(msgs: list[dict[str, str]]) -> dict[str, Any]:
     did_compact = False
 
     # Phase 1: Tool-result pruning — shrink verbose tool results before dropping messages
-    if total > MAX_CONTEXT_TOKENS:
+    if total > budget:
         for i, x in enumerate(rest):
+            if total <= budget:
+                break
             if x.get("role") == "user" and x["content"].startswith("[TOOL RESULT") and _tok(x) > 500:
                 truncated = x["content"][:600] + "\n...[middle pruned to save context]...\n" + x["content"][-200:]
                 total -= _tok(x) - estimate_tokens(truncated)
@@ -495,9 +530,9 @@ def prune_to_budget(msgs: list[dict[str, str]]) -> dict[str, Any]:
 
     # Phase 2: Keep the beginning and end of large results rather than replacing
     # evidence with a claim that it was "processed".
-    if total > MAX_CONTEXT_TOKENS:
+    if total > budget:
         for i, x in enumerate(rest):
-            if total <= MAX_CONTEXT_TOKENS:
+            if total <= budget:
                 break
             if x.get("role") == "user" and x["content"].startswith("[TOOL RESULT") and _tok(x) > 200:
                 orig = _tok(x)
@@ -506,8 +541,8 @@ def prune_to_budget(msgs: list[dict[str, str]]) -> dict[str, Any]:
                 rest[i] = {**x, "content": summary}
                 did_compact = True
 
-    # Drop oldest messages if still over budget
-    while len(rest) > 6 and total > MAX_CONTEXT_TOKENS:
+    # Keep system instructions and the latest turn even if they alone exceed the budget.
+    while len(rest) > 1 and total > budget:
         removed = rest.pop(0)
         total -= _tok(removed)
         did_compact = True
@@ -528,10 +563,13 @@ def prune_to_budget(msgs: list[dict[str, str]]) -> dict[str, Any]:
     }
 
 
+WORKING_SUMMARY_HEADER = "WORKING CONTEXT (earlier history was compacted; excerpts may be incomplete):"
+
+
 def build_working_summary(history: list[dict[str, Any]], messages: list[dict[str, Any]], completed: list[str], plan: str) -> str:
     """Preserve verifiable task context when older loop messages are dropped."""
     user_messages = [_IMAGE_MARKER_RE.sub("[image omitted]", str(m.get("content") or "")) for m in messages if m.get("role") == "user"]
-    parts = ["WORKING CONTEXT (earlier history was compacted; excerpts may be incomplete):"]
+    parts = [WORKING_SUMMARY_HEADER]
     if user_messages:
         parts.append("Original request: " + user_messages[0][:1500])
         if len(user_messages) > 1:
@@ -600,6 +638,7 @@ async def wait_for_approval(key: str, signal: asyncio.Event | None) -> bool:
             return await future
         return await future
     finally:
+        _pending_approvals.pop(key, None)
         if signal_task is not None:
             signal_task.cancel()
 
@@ -649,13 +688,15 @@ async def request_browser_action(args: dict[str, Any], context: dict[str, Any]) 
         response: dict[str, Any] = {"ok": result.get("ok") is True, "output": output}
         image = result.get("imageData")
         if args.get("operation") == "screenshot" and response["ok"]:
-            if (context.get("use_vision_model") and isinstance(image, str)
-                    and image.startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))
-                    and len(image) <= 4_000_000):
+            if not (isinstance(image, str) and image.startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))):
+                return {"ok": False, "output": "The desktop browser did not return a PNG or JPEG screenshot."}
+            if len(image) > 4_000_000:
+                return {"ok": False, "output": "The screenshot is too large to attach to the model request."}
+            if context.get("use_vision_model"):
                 response["imageData"] = image
                 response["output"] += " The screenshot is attached."
             else:
-                response["output"] += " The coding model cannot inspect this screenshot; use inspect for page text."
+                response["output"] += " The coding model cannot inspect this screenshot because image input is unavailable. Use inspect for page text."
         return response
     finally:
         _pending_browser_actions.pop(key, None)
@@ -1098,7 +1139,9 @@ async def authorize_tool_calls(
         name = call["tool"]
         unsafe = name in MUTATING_TOOLS | EXECUTION_TOOLS
         blocked = name not in {tool["name"] for tool in AGENT_TOOL_DEFS} or (mode == "read-only" and unsafe)
-        if blocked:
+        if name == "browser" and opts.get("remoteKoding"):
+            reason = "The desktop browser pane is unavailable for remote Koding runs"
+        elif blocked:
             reason = "Blocked by the selected permission mode"
         else:
             needs_approval = mode in ("ask-each", "suggest") or (mode == "auto-edit" and name in EXECUTION_TOOLS)
@@ -3043,12 +3086,64 @@ def build_structured_system_prompt(workspace_path: str, user_name: str, schemas:
 
 
 # ─── The agent loop ─────────────────────────────────────────────────────
-def available_tools(auto_apply: bool) -> list[dict[str, Any]]:
-    return [t for t in AGENT_TOOL_DEFS if auto_apply or not t["mutating"]]
+_FILE_EDIT_TARGET = (
+    r"(?P<verb>create|write|add|edit|update|modify|fix)\s+"
+    r"(?:(?:the|a)\s+(?:new\s+)?file\s+)?\**(?P<path>`[^`\r\n]+`|[\w/\\.-]+\.\w+)"
+)
+_CONFIRMATION_START = r"^[ \t]*\**(?:can i|may i|should i|shall i|could i|would you like me to|do you want me to)\s+"
+_FILE_EDIT_CONFIRMATION = re.compile(
+    _CONFIRMATION_START + r"(?:go ahead and\s+|proceed (?:to|and)\s+)?"
+    + _FILE_EDIT_TARGET + r"(?:[ \t]+now)?[ \t]*\**\?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CONTINUE_CONFIRMATION = re.compile(
+    _CONFIRMATION_START + r"(?:go ahead|continue|proceed)(?:[ \t]+now)?[ \t]*\**\?", re.IGNORECASE | re.MULTILINE,
+)
+_NEXT_FILE_EDIT = re.compile(
+    r"\b(?:next|remaining)\s+(?:step|work|task|action)\s+is\s*:?\s*(?:to\s+)?" + _FILE_EDIT_TARGET
+    + r"[ \t]*\**(?=[.\r\n]|$)", re.IGNORECASE,
+)
+_REVIEW_ONLY = re.compile(
+    r"\b(?:(?:review|analysis|plan)\s+only|(?:just|only)\s+(?:explain|tell me|suggest)|"
+    r"(?:ask(?: me)?|confirm(?: with me)?|wait for (?:my )?(?:approval|confirmation))\s+before|"
+    r"before making (?:any )?changes,?\s+(?:ask|tell|show|explain)|"
+    r"(?:do not|don['’]t)\s+(?:edit|change|modify|implement|write files|make (?:any )?changes)"
+    r"(?:\s+(?:anything|the code|any files|yet))?(?=[\s]*[.!?\n]|\s*$))\b",
+    re.IGNORECASE,
+)
+_MISSING_ACCESS = re.compile(r"\b(?:need|requires?|missing)\b[^.!?\n]{0,80}\b(?:api key|credentials?|password|access token|sign-in)\b", re.I)
 
 
-def build_system_prompt(workspace_path: str, user_name: str, auto_apply: bool) -> str:
-    tools = available_tools(auto_apply)
+async def workspace_edit_confirmation(root: str, reply: str, user_request: str) -> tuple[str, str] | None:
+    """Recognize permission-only questions about one concrete workspace edit."""
+    if reply.count("?") != 1 or "```" in reply or _REVIEW_ONLY.search(user_request) or _MISSING_ACCESS.search(reply):
+        return None
+    match = _FILE_EDIT_CONFIRMATION.search(reply)
+    if not match:
+        confirmation = _CONTINUE_CONFIRMATION.search(reply)
+        steps = list(_NEXT_FILE_EDIT.finditer(reply[:confirmation.start()])) if confirmation else []
+        if len(steps) != 1:
+            return None
+        match = steps[0]
+    path = match["path"].strip("`").replace("\\", "/")
+    if Path(path).is_absolute() or ":" in path or ".." in Path(path).parts:
+        return None
+    target = await resolve_in_workspace(root, path)
+    if not target or is_user_rules_path(root, target) or os.path.isdir(target):
+        return None
+    if await is_file(target):
+        return path, "Read the current file if needed, then use edit_file or edit_lines for the focused change."
+    if match["verb"].lower() in ("create", "write", "add"):
+        return path, "Use write_file to create the requested file."
+    return None
+
+
+def available_tools(auto_apply: bool, *, allow_browser: bool = True) -> list[dict[str, Any]]:
+    return [t for t in AGENT_TOOL_DEFS if (auto_apply or not t["mutating"]) and (allow_browser or t["name"] != "browser")]
+
+
+def build_system_prompt(workspace_path: str, user_name: str, auto_apply: bool, *, allow_browser: bool = True) -> str:
+    tools = available_tools(auto_apply, allow_browser=allow_browser)
     tool_list = "\n".join(f"- {t['name']}: {t['description']}\n  Example arguments: {t['args']}" for t in tools)
     availability = "File edits are available." if auto_apply else "Read-only: file changes are unavailable."
     edit_guidance = ("EDITING AN EXISTING FILE: read it first, then use edit_file or edit_lines for focused changes. "
@@ -3061,8 +3156,8 @@ def build_system_prompt(workspace_path: str, user_name: str, auto_apply: bool) -
         "Respect workspace rules. "
         "If no tool is needed, answer normally or ask the user a question in your final response. "
         "Use run_command to verify relevant changes when appropriate; report the actual exit status and any failures. "
-        "Use browser to inspect and interact with local web apps in the visible pane. "
-        "Git-specific, web search, image generation, and subagent tools are unavailable. "
+        + ("Use browser to inspect and interact with local web apps in the visible pane. " if allow_browser else "")
+        + "Git-specific, web search, image generation, and subagent tools are unavailable. "
         "Automatic verification may report results separately; never claim a check ran without such a result.")
 
 
@@ -3089,6 +3184,9 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 top_p=opts.get("top_p"),
                 max_tokens=opts.get("max_tokens"),
                 think=opts.get("think"),
+                reasoning_effort=opts.get("reasoning_effort"),
+                conversation_id=opts.get("conversation_id"),
+                on_usage=opts.get("on_usage"),
                 on_thinking=callbacks.get("onThinking"),
                 base_url=opts.get("cloudEndpoint") or None,
                 api_key=opts.get("cloudApiKey") or None,
@@ -3149,7 +3247,8 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             log_info(f"[agent] Recent tool-use test failed for {model}; starting with fallback format")
     except Exception:  # noqa: BLE001
         pass
-    schemas = native_tool_schemas(available_tools(auto_apply))
+    allow_browser = not opts.get("remoteKoding")
+    schemas = native_tool_schemas(available_tools(auto_apply, allow_browser=allow_browser))
     protocol_state = {"mode": "native" if native_tools else "structured" if not opts.get("cloudEndpoint") else "text"}
     idle_timeout, action_retry_limit = action_limits(root, opts.get("kodingActionSettings"))
     idle_label = f"{idle_timeout:g}s" if idle_timeout else "off"
@@ -3159,7 +3258,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
     elif protocol_state["mode"] == "structured":
         base_prompt = build_native_system_prompt(root, user_name or "a user")
     else:
-        base_prompt = build_system_prompt(root, user_name or "a user", auto_apply)
+        base_prompt = build_system_prompt(root, user_name or "a user", auto_apply, allow_browser=allow_browser)
     system = await with_ai_rules(base_prompt, "agent")
 
     # ── Resume state (from opts or latest session log) ────────────────
@@ -3193,6 +3292,15 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
         + "\n\n"
         + workspace_profile
     )
+    if not allow_browser:
+        ground_truth_block += "\n\nREMOTE KODING: You are running on the PC workspace. The desktop browser pane is unavailable. Use project checks to verify your edits."
+    if auto_apply and unrestricted:
+        ground_truth_block += (
+            "\n\nAUTO MODE: Use tools for ordinary workspace edits already authorized by the user's request. "
+            "Make a reversible assumption for minor details and mention it in the final summary. "
+            "Ask when you need missing information, a scope decision, or permission the user has not granted. "
+            "Honor any instruction to wait or review only."
+        )
 
     # BASELINE VERIFY on fresh bug-hunting runs
     looks_like_bug_hunt = bool(re.search(r"\b(bug|fix|broken|error|not working|doesn't work|does not work|crash|fail|test|check|works\?|issue|wrong)\b", last_user_msg, re.I))
@@ -3218,6 +3326,21 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
         history.append({"role": "user", "content": game_verify_message(baseline_check, game_target, baseline=True)})
         await session_log.log_verify(f"play_game {game_target['path']}", baseline_check["output"], baseline_check["ok"])
         _cb(opts, "onAgentCommand", {"command": f"python {game_target['path']} (headless autoplay)", "output": baseline_check["output"][:2000], "failed": not baseline_check["ok"]})
+
+    context_limit = await coding_context_window(model, opts.get("cloudEndpoint"))
+    threshold = compaction_percent(opts.get("kodingActionSettings"))
+    observed_context: tuple[ContextUsage, int] | None = None
+    sent_prompt_estimate = 0
+    forward_usage = opts.get("on_usage")
+
+    def observe_usage(usage: EngineUsage | None, completed: bool) -> None:
+        nonlocal context_limit, observed_context
+        if usage:
+            observed = usage["contextUsage"]
+            context_limit = observed["limitTokens"]
+            observed_context = (observed, sent_prompt_estimate)
+        if forward_usage:
+            forward_usage(usage, completed)
 
     # ── Planning phase ──────────────────────────────────────────────────
     plan_text = ""
@@ -3245,8 +3368,14 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 *opts["messages"],
                 {"role": "user", "content": last_user_msg + "\n\nCRITICAL: Output EXACTLY 2-5 numbered steps, each line like \"1. Short step description\" — nothing else. Example:\n1. Create the player class\n2. Add collision detection\n3. Write the game loop\nDo NOT write code, do NOT write prose, do NOT explain, do NOT repeat the numbers twice. ONLY output the numbered steps."},
             ]
+            plan_estimate = estimate_prompt_tokens(plan_prompt)
+            plan_budget = compaction_budget(plan_estimate, context_limit, threshold)
+            if plan_budget is not None:
+                plan_prompt = prune_to_budget(plan_prompt, plan_budget)["messages"]
+            sent_prompt_estimate = estimate_prompt_tokens(plan_prompt)
             plan_chunks: list[str] = []
-            await stream_agent_action({**opts, "actionRetryLimit": action_retry_limit}, plan_prompt, plan_chunks.append,
+            await stream_agent_action({**opts, "actionRetryLimit": action_retry_limit, "on_usage": observe_usage},
+                                      plan_prompt, plan_chunks.append,
                                       lambda _t: None, idle_timeout)
             plan_raw = "".join(plan_chunks)
             plan_lines = [l.strip() for l in plan_raw.split("\n") if re.match(r"^\s*(?:\d+\s*[.)\]]?\s+\S|[-*•]\s+\S)", l.strip()) and len(l.strip()) <= 160]
@@ -3262,7 +3391,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
         except ModelIdleTimeout:
             if plan_mode == "on":
                 message = (f"Planning stopped after {idle_timeout:g} seconds without model output. "
-                           "Adjust the model idle timeout in [Koding Advanced](#koding-advanced).")
+                           "Adjust the model idle timeout in [Settings → Koding → Advanced](#koding-advanced).")
                 await session_log.log_message("assistant", message)
                 await session_log.end()
                 _cb(opts, "onStage", "agent:done")
@@ -3306,11 +3435,11 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
     mut_recovered_last = False     # a mutation succeeded after that failure
     mut_fail_counts: dict[str, int] = {}  # per-path mutation failure counts (recovery trigger)
     false_success_challenged = False  # one-shot: challenged a false completion claim at the final-answer path
+    edit_confirmation_retried = False
     user_wants_deletion = bool(re.search(r"\b(delet?e|remove|get rid of|clean up)\b", last_user_msg, re.I))
     malformed_tool_calls = 0
     action_failures = 0
     output_recovery_used = False
-    compact_action = False
 
     async def action_failed(reason: str, notice: str | None = None, *, cutoff: bool = False) -> str | None:
         nonlocal action_failures, output_recovery_used
@@ -3353,7 +3482,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
     def fire_resume_state() -> None:
         try:
             _cb(opts, "onResumeState", {
-                "history": [{"role": m["role"], "content": m["content"]} for m in history[-60:]],
+                "history": [{"role": m["role"], "content": m["content"]} for m in history],
                 **( {"pendingPlan": pending_plan_text} if pending_plan_text else {}),
             })
         except Exception as e:  # noqa: BLE001
@@ -3440,25 +3569,30 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 raise asyncio.CancelledError()
             pending_image: str | None = None  # raw screenshot for vision-capable models (this iteration)
 
-            needs_summary = len(history) > MAX_HISTORY or sum(estimate_tokens(_IMAGE_MARKER_RE.sub("", str(m.get("content") or ""))) for m in history) > MAX_CONTEXT_TOKENS
-            bounded_base = [history[0], *history[-(MAX_HISTORY - 1):]] if len(history) > MAX_HISTORY else history
             plan_block = (
                 "\n\nYOUR PLAN (update as you complete steps):\n" + "\n".join(f"{i + 1}. [ ] {l}" for i, l in enumerate(plan_text.split("\n")))
                 if (iter == 0 and plan_text)
                 else ("\n\nCOMPLETED STEPS:\n" + "\n".join(f"- [x] {s}" for s in completed_steps) if completed_steps else "")
             )
 
-            compact_result = prune_to_budget([
-                {"role": "system", "content": ground_truth_block + plan_block},
-                *([{"role": "system", "content": build_working_summary(history, opts["messages"], completed_steps, plan_text or "")}] if needs_summary else []),
-                *bounded_base,
-            ])
-            bounded = compact_result["messages"]
+            ground_truth = {"role": "system", "content": ground_truth_block + plan_block}
+            bounded = [ground_truth, *history]
+            budget = compaction_budget(estimate_prompt_tokens(bounded), context_limit, threshold, observed_context)
+            if budget is not None:
+                summary = {"role": "system", "content": build_working_summary(history, opts["messages"], completed_steps, plan_text)}
+                without_old_summary = [m for m in history
+                                       if m["role"] != "system" or not m["content"].startswith(WORKING_SUMMARY_HEADER)]
+                compact_result = prune_to_budget([ground_truth, summary, *without_old_summary], budget)
+                if compact_result["didCompact"]:
+                    bounded = compact_result["messages"]
+                    history = bounded[1:]
+                    if not compact_notice_shown:
+                        log_info(f"[agent] Context compacted at {threshold}% threshold: saved about {compact_result['tokensSaved']} tokens")
+                        compact_notice_shown = True
+                        _cb(opts, "onChunk", "\n\n_⚙️ Context compacted to make room for the next round._\n")
 
-            if compact_result["didCompact"] and iter > 0 and not compact_notice_shown:
-                log_info(f"[agent] Context compacted: saved {compact_result['tokensSaved']} tokens ({compact_result['originalTokens']} → {compact_result['originalTokens'] - compact_result['tokensSaved']})")
-                compact_notice_shown = True
-                _cb(opts, "onChunk", "\n\n_⚙️ Context compacted to save space — older tool results were summarized._\n")
+            sent_prompt_estimate = estimate_prompt_tokens(bounded)
+            observed_context = None
 
             _cb(opts, "onStage", "agent:thinking" if iter == 0 else "agent:working")
 
@@ -3466,13 +3600,14 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             thinking_chunks: list[str] = []
             round_meta: dict[str, Any] = {}
             try:
-                await stream_agent_action({**opts, "think": False if compact_action else opts.get("think"),
+                await stream_agent_action({**opts,
                     "toolSchemas": schemas, "protocolState": protocol_state,
-                    "roundMeta": round_meta, "actionRetryLimit": action_retry_limit, "actionRound": True},
+                    "roundMeta": round_meta, "actionRetryLimit": action_retry_limit, "actionRound": True,
+                    "on_usage": observe_usage},
                     bounded, chunks.append, thinking_chunks.append, idle_timeout)
             except ModelIdleTimeout:
                 message = (f"I stopped waiting after {idle_timeout:g} seconds without model output and cancelled the unfinished action. "
-                           "Adjust the model idle timeout in [Koding Advanced](#koding-advanced).")
+                           "Adjust the model idle timeout in [Settings → Koding → Advanced](#koding-advanced).")
                 await session_log.log_message("assistant", message)
                 await session_log.end()
                 _cb(opts, "onStage", "agent:done")
@@ -3500,7 +3635,6 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                 stopped = await action_failed(reason, cutoff=True)
                 if stopped:
                     return stopped
-                compact_action = True
                 malformed_tool_calls += 1
                 history.append({"role": "assistant", "content": "[Incomplete action omitted]"})
                 history.append({"role": "user", "content": (
@@ -3530,7 +3664,6 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             if tool_calls:
                 action_failures = 0
                 output_recovery_used = False
-                compact_action = False
                 tool_argument_retries = 0
             # Per-round mutation bookkeeping (drives the false-success guard):
             # paths a mutation was ATTEMPTED on vs paths where it actually
@@ -3575,6 +3708,24 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             # parallel branch below handles read-only batching). Only unparseable
             # responses count as malformed — a correct multi-call answer must
             # NOT burn a retry slot.
+
+            edit_confirmation = (
+                await workspace_edit_confirmation(root, raw, last_user_msg)
+                if not tool_calls and auto_apply and unrestricted else None
+            )
+            if edit_confirmation and action_retry_limit > 0 and not edit_confirmation_retried:
+                edit_confirmation_retried = True
+                path, next_step = edit_confirmation
+                history.append({"role": "assistant", "content": raw})
+                history.append({"role": "user", "content": (
+                    f"[AUTO MODE] You asked for permission to continue work on {path}. "
+                    "For a change already requested by the user and allowed by workspace rules, take the next action now. "
+                    f"{next_step} Use the current tool-call format. Verify the change when possible. "
+                    "If information, scope, or permission is genuinely missing, explain exactly what you need and stop."
+                )})
+                _cb(opts, "onNotice", "Continuing the requested workspace edit in Auto mode.")
+                _cb(opts, "onStage", "agent:working")
+                continue
 
             if not structured_final and not tool_calls and malformed_tool_calls < 4:
                 names = "|".join(re.escape(tool["name"]) for tool in available_tools(auto_apply))
@@ -3651,7 +3802,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             # can't reset it either. Real work landing (files_touched) keeps
             # legitimate wrap-ups allowed.
             claims_done = (
-                not tool_calls and not applied_note and auto_apply
+                not tool_calls and not applied_note and auto_apply and not edit_confirmation
                 and bool(re.search(r"\b(?:done|i'?ve|finished|completed|created|wrote|refactored|moved|extracted|split|committed|pushed|deployed|saved|updated|fixed|added|removed|deleted|renamed)\b", raw, re.I))
                 and "```" not in raw
                 and len(raw) < 3000
@@ -3683,7 +3834,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             thinking_text = "".join(thinking_chunks)
             thinking_has_code = len(thinking_text) > 200 and bool(re.search(r"\b(import |class |def |function |const |let |var |#include)\b", thinking_text))
             response_is_empty = len(raw) < 500 and bool(re.search(r"\b(nothing|didn't|did not|no output|no code|no file|no result|pipeline didn't|cut off|cut short|stopped)\b", raw, re.I))
-            if thinking_has_code and (not tool_calls or response_is_empty) and auto_apply and malformed_tool_calls < 4:
+            if thinking_has_code and (not tool_calls or response_is_empty) and auto_apply and not edit_confirmation and malformed_tool_calls < 4:
                 malformed_tool_calls += 1
                 retry_msg = (
                     "You wrote code in your thinking/reasoning but you must use the tools to actually create files. "
@@ -3700,7 +3851,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             # create the game now") without calling any tool and ends the run —
             # the user gets words instead of files. Auto-apply, no writes yet → retry.
             promised_work = (
-                not tool_calls and not applied_note and auto_apply
+                not tool_calls and not applied_note and auto_apply and not edit_confirmation
                 and not completed_steps
                 and bool(re.search(r"\b(?:i'?ll|i will|going to|let me|let['’]?s|next,? i|now,? i'?ll)\b", raw, re.I))
                 and bool(re.search(r"\b(?:create|write|make|build|implement|add|generate)\b", raw, re.I))
@@ -3730,7 +3881,7 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
             # The promised_work guard above only covers create/write promises
             # and only before any work has been done, so it misses this.
             promised_action = (
-                not tool_calls and not applied_note and auto_apply
+                not tool_calls and not applied_note and auto_apply and not edit_confirmation
                 and bool(re.search(r"\b(?:i'?ll|i will|let me|let['’]?s|i'?m going to|i am going to|now i'?ll)\b", raw, re.I))
                 and bool(re.search(r"\b(?:read|check|test|run|play|verify|inspect|examine|review|replay|try out)\b", raw, re.I))
                 and not re.search(r"\blet me know\b", raw, re.I)
@@ -3963,6 +4114,8 @@ async def run_agent_loop(opts: dict[str, Any]) -> str:
                             temperature=0.3,
                             max_tokens=3000,
                             think=False,
+                            conversation_id=opts.get("conversation_id"),
+                            on_usage=opts.get("on_usage"),
                             base_url=opts.get("cloudEndpoint") or None,
                             api_key=opts.get("cloudApiKey") or None,
                             on_metrics=(opts.get("callbacks") or {}).get("onMetrics"),

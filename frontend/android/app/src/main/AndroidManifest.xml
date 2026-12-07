@@ -22,6 +22,12 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".RemoteKodingMonitor"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+        />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -34,6 +40,9 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- In-app self-update: download the release APK and hand it to the
          system installer. Play-Store-only policy discourages this permission
          for apps distributed via Play; Kasalix is sideloaded, where the user

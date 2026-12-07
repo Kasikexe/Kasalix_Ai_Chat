@@ -34,7 +34,7 @@ def test_stalled_action_is_cancelled_without_executing(tmp_path, monkeypatch):
     result = asyncio.run(agent.run_agent_loop({"model": "fake", "workspacePath": str(tmp_path), "autoApply": True,
         "messages": [{"role": "user", "content": "create a file"}], "callbacks": {"onStage": stages.append}}))
     assert "stopped waiting" in result
-    assert "[Koding Advanced](#koding-advanced)" in result
+    assert "[Settings → Koding → Advanced](#koding-advanced)" in result
     assert cancelled == [True]
     assert "agent:done" in stages
     assert list(tmp_path.iterdir()) == []

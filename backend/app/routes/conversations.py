@@ -17,6 +17,7 @@ from ..storage import (
     update_conversation,
 )
 from ..models import make_message
+from ..reasoning_preferences import get_reasoning_preferences
 from ..services.plugins.manager import list_plugin_modes
 from ..utils import is_path_inside, is_protected_path
 
@@ -71,6 +72,30 @@ async def list_conversations(request: Request) -> dict:
     return {"conversations": convs}
 
 
+@router.post("/sync")
+async def sync_conversations(request: Request):
+    from .chat import active_run_preview, read_json_object
+
+    body = await read_json_object(request)
+    if body is None or not isinstance(body.get("known"), dict):
+        return JSONResponse({"error": "Known conversation revisions are required"}, status_code=400)
+    owner = user_id_from_request(request)
+    conversations = await get_all_conversations(owner)
+    known = body["known"]
+    active = body.get("conversationId")
+    ids = {conv["id"] for conv in conversations}
+    return {
+        "conversations": [
+            {**{key: value for key, value in conv.items() if key != "agentState"},
+             "pendingPlan": bool((conv.get("agentState") or {}).get("pendingPlan"))}
+            for conv in conversations if known.get(conv["id"]) != conv["updatedAt"]
+        ],
+        "deleted": list(known.keys() - ids),
+        "liveRun": active_run_preview(active, owner) if isinstance(active, str) and active in ids else None,
+        "reasoningPreferences": get_reasoning_preferences(owner),
+    }
+
+
 @router.get("/{conv_id}")
 async def get_one(conv_id: str, request: Request) -> dict:
     owner_id = user_id_from_request(request)
@@ -121,6 +146,8 @@ async def update_one(conv_id: str, request: Request) -> dict:
     try:
         owner_id = user_id_from_request(request)
         updates = await request.json()
+        updates.pop("remoteRuns", None)
+        updates.pop("sessionPromptCache", None)
         conv = await update_conversation(conv_id, owner_id, updates)
         if not conv:
             return JSONResponse({"error": "Not found"}, status_code=404)

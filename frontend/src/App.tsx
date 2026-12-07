@@ -4,6 +4,7 @@ import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ChatView } from './components/ChatView';
 import { AgentWorkspace } from './components/AgentWorkspace';
+import { RemoteKoding } from './components/RemoteKoding';
 import { ServerConnect } from './components/ServerConnect';
 import { ServerConfig } from './components/ServerConfig';
 import { ServerDownOverlay } from './components/ServerDownOverlay';
@@ -12,6 +13,7 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { UserSetup } from './components/UserSetup';
 import { ToastProvider, useToast } from './hooks/useToast';
 import { useModelAssignments } from './hooks/useModelAssignments';
+import { useModelReasoning } from './hooks/useModelReasoning';
 import { useConversations } from './hooks/useConversations';
 import { discardLiveConversation } from './hooks/useChat';
 import { useIsMobile } from './hooks/useIsMobile';
@@ -25,27 +27,16 @@ import {
  clearUserProfile,
  clearSessionToken,
  isLoggedIn,
+ isInCapacitor,
 } from './services/api';
-import type { ConversationMode, UserProfile, PluginMode } from './types';
-
-const THINKING_KEY = 'ai-chat:thinkingEnabled';
+import { RemoteKodingNotifications } from './services/remoteKodingNotifications';
+import type { ConversationMode, OllamaModel, UserProfile, PluginMode } from './types';
+import { OPEN_KODING_ADVANCED } from './utils/kodingActionSettings';
 
 function App() {
  const [user, setUser] = useState<UserProfile | null>(() => getUserProfile());
  const [serverConnected, setServerConnected] = useState(false);
  const [sessionChecked, setSessionChecked] = useState(false);
- // Thinking is AUTO by default (adaptive): the backend decides per message
- // whether reasoning is needed. Switching it off disables thinking entirely.
- const [thinkingEnabled, setThinkingEnabled] = useState<boolean>(() => {
- const stored = localStorage.getItem(THINKING_KEY);
- return stored !== 'false';
- });
-
- // Persist thinking preference
- useEffect(() => {
- localStorage.setItem(THINKING_KEY, String(thinkingEnabled));
- }, [thinkingEnabled]);
-
  // Check for existing session on startup
  useEffect(() => {
  (async () => {
@@ -53,7 +44,7 @@ function App() {
  const result = await api.checkSession();
  if (result.authenticated && result.user) {
  setUser(result.user);
- } else {
+ } else if (!(isInCapacitor() && result.unreachable && getUserProfile())) {
  // Session expired or invalid — user will need to login
  clearSessionToken();
  setUser(null);
@@ -70,6 +61,7 @@ function App() {
  // this is what previously left the client looking frozen/"lost connection".
  useEffect(() => {
  const onAuthInvalid = () => {
+ if (isInCapacitor()) void RemoteKodingNotifications.clear().catch(() => {});
  clearUserProfile();
  setUser(null);
  };
@@ -151,11 +143,10 @@ function App() {
  <ChatApp
  user={user}
  onSwitchUser={async () => {
+ if (isInCapacitor()) void RemoteKodingNotifications.clear().catch(() => {});
  await api.logout();
  setUser(null);
  }}
- thinkingEnabled={thinkingEnabled}
- onToggleThinking={() => setThinkingEnabled(t => !t)}
  />
  </ToastProvider>
  );
@@ -164,16 +155,19 @@ function App() {
 interface ChatAppProps {
  user: UserProfile;
  onSwitchUser: () => void;
- thinkingEnabled: boolean;
- onToggleThinking: () => void;
 }
 
-function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: ChatAppProps) {
+function ChatApp({ user, onSwitchUser }: ChatAppProps) {
+ const remoteKoding = isInCapacitor();
+ const remoteSelectionKey = `ai-chat:remote-koding:${user.id}`;
+ const [initialRemoteSelection] = useState(() => remoteKoding ? sessionStorage.getItem(remoteSelectionKey) : null);
+ const initialMode = initialRemoteSelection !== null ? 'agent' : 'chat';
  const [serverConfigOpen, setServerConfigOpen] = useState(false);
  const {
  loading: assignmentsLoading,
+ isKasalix,
  getChatModel,
- getThinkingModel,
+ getResolvedModel,
  } = useModelAssignments();
  const { theme, toggleTheme } = useTheme();
  const {
@@ -187,11 +181,23 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  resetMemory,
  refresh: refreshMemory,
  } = useMemory();
- const { conversations, loading: conversationsLoading, create, remove, rename, update, refresh } = useConversations();
- const [activeId, setActiveId] = useState<string | null>(null);
+ const [activeId, setActiveId] = useState<string | null>(initialRemoteSelection || null);
+ const { conversations, loading: conversationsLoading, create, remove, rename, update, refresh, liveRun,
+   reasoningPreferences, saveReasoningPreference } = useConversations(activeId);
  const [sidebarOpen, setSidebarOpen] = useState(false);
- const [userSettingsOpen, setUserSettingsOpen] = useState(false);
- const [mode, setMode] = useState<ConversationMode>('chat');  const [viewTab, setViewTab] = useState<'chat' | 'agent'>('chat');
+ const [settingsSection, setSettingsSection] = useState<'core' | 'koding' | null>(null);
+ useEffect(() => {
+ const openKoding = () => setSettingsSection('koding');
+ window.addEventListener(OPEN_KODING_ADVANCED, openKoding);
+ return () => window.removeEventListener(OPEN_KODING_ADVANCED, openKoding);
+ }, []);
+ const [mode, setMode] = useState<ConversationMode>(initialMode);
+ const [viewTab, setViewTab] = useState<'chat' | 'agent'>(initialMode);
+ useEffect(() => {
+ if (!remoteKoding) return;
+ if (mode === 'agent') sessionStorage.setItem(remoteSelectionKey, activeId ?? '');
+ else sessionStorage.removeItem(remoteSelectionKey);
+ }, [remoteKoding, remoteSelectionKey, mode, activeId]);
  const [pluginModes, setPluginModes] = useState<PluginMode[]>([]);
  const [selectedPluginModeId, setSelectedPluginModeId] = useState<string | null>(null);
  const selectedPluginMode = pluginModes.find((item) => item.id === selectedPluginModeId) || null;
@@ -200,8 +206,10 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  const [offlineWorkspace, setOfflineWorkspace] = useState<string | null>(null);
  const [searchQuery, setSearchQuery] = useState('');
  const [searchActive, setSearchActive] = useState(false);
- // Installed models -> whether they support thinking (from the backend).
- const [modelSupport, setModelSupport] = useState<Record<string, boolean>>({});
+ const [installedModels, setInstalledModels] = useState<OllamaModel[] | null>(null);
+ const chatModel = assignmentsLoading ? 'qwen3:4b' : getChatModel();
+ const chatModelName = assignmentsLoading ? '' : getResolvedModel('chat').model;
+ const codeAssignment = getResolvedModel('code');
 
  const handleSearchChange = (query: string) => {
  setSearchQuery(query);
@@ -222,38 +230,35 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  // Refresh capabilities after returning from the Engine or Server App.
  useEffect(() => {
  let cancelled = false;
- const loadModelSupport = async () => {
+ const loadModels = async () => {
  try {
  const list = await api.getModels();
  if (cancelled) return;
- const map: Record<string, boolean> = {};
- for (const m of list) map[m.name] = m.supportsThinking !== false;
- setModelSupport(map);
+ setInstalledModels(list);
  } catch {
- // Server offline — unknown models default to supported below.
+ // Keep the last known list while the server is offline.
  }
  };
- void loadModelSupport();
- window.addEventListener('focus', loadModelSupport);
+ void loadModels();
+ window.addEventListener('focus', loadModels);
  return () => {
  cancelled = true;
- window.removeEventListener('focus', loadModelSupport);
+ window.removeEventListener('focus', loadModels);
  };
- }, []);
+ }, [chatModelName, codeAssignment.model]);
 
- // Unknown / not-yet-installed models default to supported so the toggle
- // doesn't vanish for a transient state.
- const chatModel = assignmentsLoading ? 'qwen3:4b' : getChatModel();
- const thinkingChatModel = assignmentsLoading ? 'qwen3:4b' : getThinkingModel();
- const chatSupportsThinking = modelSupport[chatModel] !== false;
- const thinkingModelSupportsThinking = modelSupport[thinkingChatModel] !== false;
+ const installedChatModel = installedModels?.find(item => item.name === chatModelName)
+ ?? installedModels?.find(item => item.provider !== 'kasalix' && item.name === `${chatModelName}:latest`);
+ const chatModelDetails = { ...installedChatModel, name: chatModelName };
+ const installedCodeModel = installedModels?.find(item => item.name === codeAssignment.model ||
+ (item.provider !== 'kasalix' && item.name.split(':')[0] === codeAssignment.model.split(':')[0]));
+ const codeModelName = assignmentsLoading ? '' :
+ ((!installedModels || installedCodeModel) && codeAssignment.model) || chatModel;
+ const codingModel = { ...(installedModels?.find(item => item.name === codeModelName) ?? installedCodeModel), name: codeModelName };
+ const chatReasoning = useModelReasoning(user.id, chatModelDetails, reasoningPreferences, saveReasoningPreference);
+ const codingReasoning = useModelReasoning(user.id, codingModel, reasoningPreferences, saveReasoningPreference);
 
- // The client always sends the base chat model. In auto mode the backend
- // decides per message whether to think, and routes to the dedicated
- // Chat (Thinking) model when the base model can't think.
  const model = chatModel;
- // The toggle is only useful when thinking is possible via one of the two models.
- const thinkingSupported = chatSupportsThinking || thinkingModelSupportsThinking;
 
  // Web search is always enabled (no toggle needed)
 
@@ -334,7 +339,7 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  const handleDelete = async (id: string) => {
  try {
  await remove(id);
- discardLiveConversation(id);
+ discardLiveConversation(user.id, id);
  if (activeId === id) setActiveId(null);
  } catch (e) {
  console.error('[App] Delete conversation failed:', e);
@@ -361,12 +366,16 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  }, [selectedPluginModeId, mode]);
 
  const handleModeChange = (newMode: ConversationMode) => {
- // Agent modes are only available in the desktop app
- const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI?.isElectron;  if (!isElectron && newMode === 'agent') return;
+ const isElectron = !!(window as any).electronAPI?.isElectron;
+ if (!isElectron && !remoteKoding && newMode === 'agent') return;
  setMode(newMode);
  setSelectedPluginModeId(null);
  setViewTab(newMode);
  setActiveId(null);
+ if (remoteKoding && newMode === 'agent') {
+ void refresh();
+ setSidebarOpen(false);
+ }
  };
 
  const handlePluginModeChange = (pluginMode: PluginMode) => {
@@ -431,8 +440,9 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  onClose={() => setSidebarOpen(false)}
  user={localUser}
  onSwitchUser={onSwitchUser}
- onUserSettings={() => setUserSettingsOpen(true)}
+ onUserSettings={() => setSettingsSection('core')}
  mode={mode}
+ remoteKoding={remoteKoding}
  onModeChange={handleModeChange}
  pluginModes={pluginModes}
  selectedPluginModeId={selectedPluginModeId}
@@ -442,9 +452,6 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  <div className="flex-1 flex flex-col min-w-0">
  <Header
  onMenuClick={() => setSidebarOpen(true)}
- thinkingEnabled={thinkingEnabled}
- onToggleThinking={onToggleThinking}
- thinkingSupported={thinkingSupported}
  conversation={activeConv}
  onConfigureServer={() => setServerConfigOpen(true)}
  />
@@ -453,14 +460,22 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  <div
  key={selectedPluginModeId || viewTab}
  className="flex-1 flex flex-col min-h-0 animate-mode-fade-in"
- >  {mode === 'agent' ? (
+ >  {mode === 'agent' && remoteKoding ? (
+ <RemoteKoding conversations={conversations} conversation={activeConv} loading={conversationsLoading}
+ onSelect={id => { setActiveId(id); setSidebarOpen(false); }} onRefresh={refresh} liveRun={liveRun} model={codingModel}
+ reasoning={codingReasoning} isKasalix={isKasalix} />
+ ) : mode === 'agent' ? (
  <AgentWorkspace
+ isKasalix={isKasalix}
  pluginMode={selectedPluginMode}
  key={activeConv?.id || 'new'}
  conversation={activeConv}
+ liveRun={liveRun}
  offlineWorkspace={offlineWorkspace}
  onCreateNew={handleNewChat} model={model}
- thinkingEnabled={thinkingEnabled}
+ codingModel={codingModel}
+ reasoning={codingReasoning}
+ userId={user.id}
  onMessageSent={() => { refresh(); refreshMemory(); }}
  onConversationCreated={handleConversationCreated}
  onConversationStarted={handleConversationStarted}
@@ -487,13 +502,19 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  />
  ) : (
  <ChatView
+ isKasalix={isKasalix}
  pluginMode={selectedPluginMode}
  pluginSelection={activeConv?.pluginSelection}
  key={activeConv?.id || 'new'}
  initialMessages={activeConv?.messages || []}
  conversationId={activeConv?.id}
+ revision={activeConv?.updatedAt}
+ liveRun={liveRun}
+ sessionPromptCache={activeConv?.sessionPromptCache}
  model={model}
- thinkingEnabled={thinkingEnabled}
+ chatModel={chatModelDetails}
+ reasoning={chatReasoning}
+ userId={user.id}
  onMessageSent={() => { refresh(); refreshMemory(); }}
  onConversationCreated={handleConversationCreated}
  onConversationStarted={handleConversationStarted}
@@ -533,8 +554,10 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  </div>
 
  <UserSettingsModal
- open={userSettingsOpen}
- onClose={() => setUserSettingsOpen(false)}
+ isKasalix={isKasalix}
+ open={settingsSection !== null}
+ initialSection={settingsSection ?? 'core'}
+ onClose={() => setSettingsSection(null)}
  profile={localUser}
  onUpdate={(updates) => {
  const updated = updateUserProfile(updates);
@@ -542,9 +565,6 @@ function ChatApp({ user, onSwitchUser, thinkingEnabled, onToggleThinking }: Chat
  return updated;
  }}
  onSwitch={onSwitchUser}
- thinkingEnabled={thinkingEnabled}
- onToggleThinking={onToggleThinking}
- thinkingSupported={thinkingSupported}
  theme={theme}
  onToggleTheme={toggleTheme}
  memoryEnabled={memory.enabled}

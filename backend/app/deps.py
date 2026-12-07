@@ -33,6 +33,7 @@ ADMIN_PATHS = [
 # admin_authenticated() always allows requests now.
 
 SESSION_PROTECTED_PATHS = [
+    "/api/auth/reasoning",
     "/api/chat",
     "/api/conversations",
     "/api/files",

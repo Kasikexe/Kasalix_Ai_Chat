@@ -17,6 +17,7 @@ from typing import Any
 
 from ..config import get_data_dir
 from ..logger import error as log_error
+from ..models import Conversation, Message, ToolActivity
 
 SESSION_EVENT_TYPES = (
     "run:start",
@@ -33,6 +34,96 @@ SESSION_EVENT_TYPES = (
     "error",
     "stage",
 )
+
+
+def tool_argument_summary(tool: str, args: dict[str, Any]) -> str:
+    def field(key: str) -> str:
+        value = args.get(key)
+        return value[:250] if isinstance(value, str) else ""
+
+    if tool == "rename_file":
+        return " → ".join(filter(None, (field("from"), field("to"))))
+    if tool == "browser":
+        return " ".join(filter(None, (field("operation"), field("path") or field("url") or field("selector"))))
+    if tool == "run_command":
+        return field("command") or " ".join(filter(None, (field("operation"), field("process_id"))))
+    return field("path") or field("pattern") or field("query")
+
+
+def finish_tool_activity(timeline: list[ToolActivity], tool: str | None, ok: bool) -> None:
+    for event in reversed(timeline):
+        if event["tool"] == tool and event["status"] == "running":
+            event["status"] = "done" if ok else "error"
+            break
+
+
+def _saved_tool_activity(path: Path, reply_at: float) -> list[ToolActivity]:
+    timeline: list[ToolActivity] = []
+    with path.open(encoding="utf-8") as log:
+        for line in log:
+            event = json.loads(line)
+            if event.get("type") == "run:end":
+                ended = datetime.fromisoformat(event["ts"]).timestamp() * 1000
+                if ended <= reply_at:
+                    return [{**step, "status": "error" if step["status"] == "running" else step["status"]} for step in timeline]
+                break
+            if event.get("type") == "tool:call":
+                call = json.loads(event["content"])
+                tool, args = call.get("tool"), call.get("args")
+                if isinstance(tool, str) and isinstance(args, dict):
+                    timeline.append({"type": "tool", "tool": tool, "args": tool_argument_summary(tool, args), "status": "running"})
+            elif event.get("type") == "tool:result":
+                finish_tool_activity(timeline, event.get("label"), bool((event.get("meta") or {}).get("ok")))
+    return []
+
+
+def restore_tool_history(conversations: dict[str, Conversation]) -> bool:
+    """Match legacy replies to completed logs by owner, session and turn timestamps."""
+    candidates: dict[tuple[str, str], list[tuple[float, float, Message]]] = {}
+    for conv in conversations.values():
+        if conv.get("mode") != "agent" or not conv.get("ownerId"):
+            continue
+        last_user = None
+        for message in conv.get("messages", []):
+            if not isinstance(message, dict):
+                continue
+            if message.get("role") == "user":
+                last_user = message.get("timestamp")
+            elif message.get("role") == "assistant":
+                reply_at = message.get("timestamp")
+                if "timeline" not in message and isinstance(last_user, (int, float)) and isinstance(reply_at, (int, float)):
+                    candidates.setdefault((conv["ownerId"], conv["id"]), []).append((last_user, reply_at, message))
+                last_user = None
+    if not candidates:
+        return False
+
+    matches: dict[int, list[Path]] = {}
+    for path in (get_data_dir() / "session-logs").glob("*.jsonl"):
+        try:
+            with path.open(encoding="utf-8") as log:
+                first = json.loads(log.readline())
+            meta = first["meta"]
+            turns = candidates.get((meta.get("ownerId"), meta.get("conversationId")))
+            if first.get("type") != "run:start" or not turns:
+                continue
+            started = datetime.fromisoformat(first["ts"]).timestamp() * 1000
+            for user_at, reply_at, message in turns:
+                if user_at <= started <= reply_at:
+                    matches.setdefault(id(message), []).append(path)
+                    break
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+
+    for turns in candidates.values():
+        for _, reply_at, message in turns:
+            paths = matches.get(id(message), [])
+            message["timeline"] = []
+            if len(paths) == 1:
+                try:
+                    message["timeline"] = _saved_tool_activity(paths[0], reply_at)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    pass
+    return True
 
 
 class SessionLog:
