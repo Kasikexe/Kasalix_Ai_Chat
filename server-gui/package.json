@@ -2,6 +2,7 @@
   "name": "kasalix-server-gui",
   "version": "0.16.0",
   "private": true,
+  "license": "Apache-2.0",
   "main": "main.cjs",
   "scripts": {
     "dev": "electron .",

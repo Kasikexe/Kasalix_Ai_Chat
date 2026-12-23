@@ -52,15 +52,29 @@ export function AboutModal({ open, onClose }: Props) {
  .catch(() => setInfo(null))
  .finally(() => setLoading(false));
  } else {
- // Running in a plain browser — show static fallback info
+ // Plain browser / Android app — load the legal documents bundled with the build.
+ const names = ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+ Promise.all(
+ names.map(async (name) => {
+ try {
+ const response = await fetch(`${import.meta.env.BASE_URL}legal/${name}`);
+ return { name, content: response.ok ? await response.text() : null };
+ } catch {
+ return { name, content: null };
+ }
+ }),
+ )
+ .then((legal) => {
  setInfo({
  name: 'Kasalix AI Chat',
  version: '',
  copyright: 'Copyright (c) 2026 Filip Kasman',
  license: 'Apache License 2.0',
- legal: [],
+ legal,
  });
- setLoading(false);
+ setSelected(legal.find((doc) => doc.content) || null);
+ })
+ .finally(() => setLoading(false));
  }
  }, [open]);
 
@@ -212,8 +226,7 @@ export function AboutModal({ open, onClose }: Props) {
  </div>
  ) : (
  <p className="text-xs text-gray-500 leading-relaxed">
- Legal documents (LICENSE, NOTICE, THIRD_PARTY_NOTICES) are bundled with the desktop app and
- available in the project repository.
+ Legal documents (LICENSE, NOTICE, THIRD_PARTY_NOTICES) are bundled with this app.
  </p>
  )}
  </>
