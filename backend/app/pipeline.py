@@ -862,6 +862,10 @@ async def build_memory_context(user_id: str | None = None, *, plugin_scoped: boo
 
 # ─── Main pipeline ───────────────────────────────────────────
 async def run_pipeline(opts: dict[str, Any]) -> str:
+    if opts.get("mode") == "work":
+        from .services.work_agent import run_work
+
+        return await run_work(opts)
     from .agent import run_agent_loop
 
     model = opts["model"]

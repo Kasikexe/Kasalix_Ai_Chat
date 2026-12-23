@@ -161,7 +161,9 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  const remoteKoding = isInCapacitor();
  const remoteSelectionKey = `ai-chat:remote-koding:${user.id}`;
  const [initialRemoteSelection] = useState(() => remoteKoding ? sessionStorage.getItem(remoteSelectionKey) : null);
- const initialMode = initialRemoteSelection !== null ? 'agent' : 'chat';
+ const workSelectionKey = `ai-chat:work-session:${user.id}`;
+ const [initialWorkSelection] = useState(() => localStorage.getItem(workSelectionKey));
+ const initialMode = initialWorkSelection !== null ? 'work' : initialRemoteSelection !== null ? 'agent' : 'chat';
  const [serverConfigOpen, setServerConfigOpen] = useState(false);
  const {
  loading: assignmentsLoading,
@@ -181,7 +183,7 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  resetMemory,
  refresh: refreshMemory,
  } = useMemory();
- const [activeId, setActiveId] = useState<string | null>(initialRemoteSelection || null);
+ const [activeId, setActiveId] = useState<string | null>((initialWorkSelection ?? initialRemoteSelection) || null);
  const { conversations, loading: conversationsLoading, create, remove, rename, update, refresh, liveRun,
    reasoningPreferences, saveReasoningPreference } = useConversations(activeId);
  const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -192,7 +194,11 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  return () => window.removeEventListener(OPEN_KODING_ADVANCED, openKoding);
  }, []);
  const [mode, setMode] = useState<ConversationMode>(initialMode);
- const [viewTab, setViewTab] = useState<'chat' | 'agent'>(initialMode);
+ const [viewTab, setViewTab] = useState<ConversationMode>(initialMode);
+ useEffect(() => {
+ if (mode === 'work') localStorage.setItem(workSelectionKey, activeId ?? '');
+ else localStorage.removeItem(workSelectionKey);
+ }, [workSelectionKey, mode, activeId]);
  useEffect(() => {
  if (!remoteKoding) return;
  if (mode === 'agent') sessionStorage.setItem(remoteSelectionKey, activeId ?? '');
@@ -250,12 +256,17 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  const installedChatModel = installedModels?.find(item => item.name === chatModelName)
  ?? installedModels?.find(item => item.provider !== 'kasalix' && item.name === `${chatModelName}:latest`);
  const chatModelDetails = { ...installedChatModel, name: chatModelName };
+ const workModelName = assignmentsLoading ? '' : chatModel;
+ const installedWorkModel = installedModels?.find(item => item.name === workModelName)
+ ?? installedModels?.find(item => item.provider !== 'kasalix' && item.name === `${workModelName}:latest`);
+ const workModelDetails = { ...installedWorkModel, name: workModelName };
  const installedCodeModel = installedModels?.find(item => item.name === codeAssignment.model ||
  (item.provider !== 'kasalix' && item.name.split(':')[0] === codeAssignment.model.split(':')[0]));
  const codeModelName = assignmentsLoading ? '' :
  ((!installedModels || installedCodeModel) && codeAssignment.model) || chatModel;
  const codingModel = { ...(installedModels?.find(item => item.name === codeModelName) ?? installedCodeModel), name: codeModelName };
  const chatReasoning = useModelReasoning(user.id, chatModelDetails, reasoningPreferences, saveReasoningPreference);
+ const workReasoning = useModelReasoning(user.id, workModelDetails, reasoningPreferences, saveReasoningPreference);
  const codingReasoning = useModelReasoning(user.id, codingModel, reasoningPreferences, saveReasoningPreference);
 
  const model = chatModel;
@@ -511,11 +522,11 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  revision={activeConv?.updatedAt}
  liveRun={liveRun}
  sessionPromptCache={activeConv?.sessionPromptCache}
- model={model}
- chatModel={chatModelDetails}
- reasoning={chatReasoning}
+ model={mode === 'work' ? workModelName : model}
+ chatModel={mode === 'work' ? workModelDetails : chatModelDetails}
+ reasoning={mode === 'work' ? workReasoning : chatReasoning}
  userId={user.id}
- onMessageSent={() => { refresh(); refreshMemory(); }}
+ onMessageSent={() => { refresh(); if (mode !== 'work') refreshMemory(); }}
  onConversationCreated={handleConversationCreated}
  onConversationStarted={handleConversationStarted}
  searchQuery={searchActive ? searchQuery : undefined}
@@ -524,7 +535,8 @@ function ChatApp({ user, onSwitchUser }: ChatAppProps) {
  // Update local state immediately without waiting for API refresh
  api.getConversation(id).then((conv) => update(conv)).catch(() => {});
  }}
- onForkConversation={async (forkMessages) => {
+ onCreateWorkSession={mode === 'work' ? async () => (await create(workModelName, undefined, 'work')).id : undefined}
+ onForkConversation={mode === 'work' ? undefined : async (forkMessages) => {
  try {
  const conv = await create(model, undefined, 'chat', undefined, selectedPluginModeId || undefined, activeConv?.pluginSelection?.id);
  // Add the forked messages to the new conversation

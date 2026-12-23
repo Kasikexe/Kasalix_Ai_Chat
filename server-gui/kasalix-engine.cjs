@@ -156,18 +156,28 @@ function makeEngineManager(userData, network) {
     return { status, port: match[1], baseUrl: record.baseUrl };
   }
 
+  async function listModels(baseUrl) {
+    const catalog = await localJson(baseUrl, '/api/models', 10_000);
+    if (!Array.isArray(catalog.data?.models)) throw new Error('Kasalix AI Engine could not list its models.');
+    return catalog.data.models.filter(model => model.id && !model.error);
+  }
+
+  async function getInstalledModels() {
+    const live = await connection();
+    if (!live) throw new Error('Open Kasalix AI Engine to check which models are installed.');
+    return { models: await listModels(live.baseUrl) };
+  }
+
   async function modelSettingsMetadata() {
     const live = await connection();
     if (!live) throw new Error('Open Kasalix AI Engine to edit model settings.');
-    const [schema, catalog] = await Promise.all([
+    const [schema, models] = await Promise.all([
       localJson(live.baseUrl, '/api/settings', 10_000),
-      localJson(live.baseUrl, '/api/models', 10_000),
+      listModels(live.baseUrl),
     ]);
     if (schema.status === 404) throw new Error('Update Kasalix AI Engine to edit advanced model settings.');
-    if (!schema.data?.tuningOptions || !Array.isArray(catalog.data?.models)) {
-      throw new Error('Kasalix AI Engine could not provide model settings.');
-    }
-    return { tuningOptions: schema.data.tuningOptions, models: catalog.data.models.filter(model => model.id && !model.error) };
+    if (!schema.data?.tuningOptions) throw new Error('Kasalix AI Engine could not provide model settings.');
+    return { tuningOptions: schema.data.tuningOptions, parallelRequests: schema.data.parallelRequests, models };
   }
 
   function readModelSettings() {
@@ -349,7 +359,7 @@ function makeEngineManager(userData, network) {
     }
   }
 
-  return { supported, running, status, start, restart, updateInfo, prepare, getModelSettings, saveModelSettings };
+  return { supported, running, status, start, restart, updateInfo, prepare, getInstalledModels, getModelSettings, saveModelSettings };
 }
 
 module.exports = { makeEngineManager, modelSettingsFile };

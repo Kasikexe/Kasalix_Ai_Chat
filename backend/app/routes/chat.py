@@ -46,6 +46,7 @@ def active_run_preview(conversation_id: str, owner: str) -> dict[str, Any] | Non
         "content": state["full_response"][-32_000:], "thinking": state["full_thinking"][-24_000:],
         "thinkingActive": state["thinking_active"], "timeline": state["timeline"],
         "engineUsage": state.get("engine_usage"), "approval": state.get("approval"),
+        **({"workFiles": state["work_files"]} if state.get("work_files") else {}),
     }
 
 
@@ -162,7 +163,8 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
             replace_from = turn.get("replaceFrom")
             if replace_from is not None and type(replace_from) is not int:
                 return JSONResponse({"error": "Invalid message to replace"}, status_code=400)
-        mode = "agent" if body.get("mode") == "agent" else "chat"
+        requested_mode = body.get("mode")
+        mode = requested_mode if requested_mode in ("agent", "work") else "chat"
         selection = body.get("reasoning", body.get("kodingReasoning") if mode == "agent" else None)
         reasoning = None
         if isinstance(selection, dict) and isinstance(selection.get("model"), str):
@@ -241,6 +243,10 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
             conv_mode = mode
             conv_workspace_path = new_conv.get("workspacePath") or req_workspace_path
 
+        if conv_mode == "work" and (messages[-1].get("role") != "user"
+                                    or not isinstance(messages[-1].get("content"), str)
+                                    or not messages[-1]["content"].strip()):
+            return JSONResponse({"error": "Enter a request for Work."}, status_code=400)
         pipeline_messages = messages
         if plugin_selection and plugin_selection.get("instructions"):
             pipeline_messages = [{"role": "system", "content": "Plugin mode instructions:\n" + plugin_selection["instructions"]}, *messages]
@@ -316,8 +322,9 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                 return JSONResponse({"error": "Invalid message to replace"}, status_code=400)
 
         timeline: list[ToolActivity] = []
+        work_result_files: list[dict] = []
         state = {"full_response": "", "full_thinking": "", "thinking_active": False, "current_stage": "", "reply_saved": False,
-                 "sources": [], "timeline": timeline}
+                 "sources": [], "timeline": timeline, "work_files": work_result_files}
         signal = asyncio.Event()
 
         run = {"signal": signal, "ownerId": owner_id, "remoteId": remote_id, "state": state,
@@ -325,7 +332,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
         active_runs[active_conv_id] = run
         last_message = messages[-1]
         if last_message.get("role") == "user":
-            saved_content = persist_data_urls(last_message.get("content", ""))
+            saved_content = last_message.get("content", "") if conv_mode == "work" else persist_data_urls(last_message.get("content", ""))
             saved_conversation = await add_message(active_conv_id, owner_id, make_message("user", saved_content), replace_from=replace_from)
             if saved_conversation:
                 run["userTimestamp"] = saved_conversation["messages"][-1]["timestamp"]
@@ -352,7 +359,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                 nonlocal saved_cache
                 if state["reply_saved"]:
                     return
-                has_reply = bool(state["full_response"] or timeline)
+                has_reply = bool(state["full_response"] or timeline or work_result_files)
                 if session_cache is not None and session_cache != saved_cache:
                     await update_conversation(active_conv_id, owner_id, {"sessionPromptCache": session_cache}, touch=not has_reply)
                     saved_cache = session_cache
@@ -367,7 +374,8 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                     active_conv_id, owner_id,
                     make_message("assistant", content, thinking=state["full_thinking"] or None,
                                  sources=state["sources"] or None, durationMs=int(time.time() * 1000) - run["startedAt"],
-                                 **reply_meta, **({"timeline": activity} if conv_mode == "agent" else {}),
+                                 **reply_meta, **({"timeline": activity} if conv_mode in ("agent", "work") else {}),
+                                 **({"workFiles": work_result_files.copy()} if work_result_files else {}),
                                  **({"engineUsage": last_usage} if last_usage is not None else {})),
                 )
                 state["reply_saved"] = True
@@ -419,7 +427,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
 
             def on_stage(stage: str) -> None:
                 state["current_stage"] = stage
-                if stage not in ("agent:thinking", "agent:working", "agent:plan", "chat:thinking"):
+                if stage not in ("agent:thinking", "agent:working", "agent:plan", "chat:thinking", "work:thinking"):
                     state["thinking_active"] = False
                 emit({"type": "stage", "stage": stage})
 
@@ -476,6 +484,12 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                 tool, ok = result.get("tool"), bool(result.get("ok"))
                 finish_tool_activity(timeline, tool, ok)
                 emit({"type": "agent_tool_result", "tool": tool, "ok": ok, "output": result.get("output")})
+
+            def on_work_file(file: dict[str, Any]) -> None:
+                if any(item["id"] == file["id"] for item in work_result_files):
+                    return
+                work_result_files.append(file)
+                emit({"type": "work_file", "file": file})
 
             def on_model_info(model: str, source: str) -> None:
                 reply_meta.update(generatedBy=model, modelSource=source)
@@ -535,6 +549,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                             "autoApply": auto_apply,
                             "onAgentTool": on_tool,
                             "onToolResult": on_tool_result,
+                            "onWorkFile": on_work_file,
                             "onFileWritten": lambda w: on_file_written(w, emit),
                             "onAgentCommand": lambda cmd: emit({"type": "agent_command", "command": cmd.get("command"), "output": cmd.get("output"), "failed": cmd.get("failed")}),
                             "onQuestion": lambda key, q: emit({"type": "agent_question", "key": key, "question": q}),
@@ -578,7 +593,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                         terminal = {"status": "completed"}
 
                     # Async memory extraction after response is complete
-                    if state["full_response"] and last_message.get("role") == "user" and not signal.is_set():
+                    if conv_mode != "work" and state["full_response"] and last_message.get("role") == "user" and not signal.is_set():
                         try:
                             memory = await get_memory(memory_user_id) if memory_user_id else None
                             if memory and memory.get("enabled") and not (scoped_memory and selected_id):
@@ -600,7 +615,7 @@ async def _start_chat(request: Request, *, remote: bool = False) -> Any:
                         message = str(e) or "Unknown error"
                         terminal = {"status": "failed", "error": message}
                         log_error("[chat] Pipeline error:", message)
-                        is_cloud_error = looks_like_cloud_failure(message)
+                        is_cloud_error = conv_mode != "work" and looks_like_cloud_failure(message)
                         if is_cloud_error:
                             emit({"type": "stage", "stage": "cloud:unavailable"})
                         await save_reply()

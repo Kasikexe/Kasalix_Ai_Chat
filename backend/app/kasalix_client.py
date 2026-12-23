@@ -25,7 +25,9 @@ class EngineError(RuntimeError):
 
 
 _loopback = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
-_generation = asyncio.Lock()
+_admission = asyncio.Lock()
+_reserved: dict[str, int] = {}
+_poll_interval = 0.25
 
 
 def _descriptor() -> tuple[str, str | None]:
@@ -185,15 +187,22 @@ def _messages(messages: list[dict], vision: bool) -> list[dict]:
     return ([{"role": "system", "content": "\n\n".join(instructions)}] if instructions else []) + result
 
 
-def _preferred_mtp(entry: dict, status: dict, edit_draft: bool | None = None) -> bool | None:
+def _gui_settings() -> dict | None:
     settings_path = os.environ.get("KASALIX_SERVER_GUI_SETTINGS")
-    if not settings_path or entry.get("supportsMtp") is not True:
+    if not settings_path:
         return None
     try:
         settings = json.loads(Path(settings_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    if not isinstance(settings, dict) or settings.get("engineUseMtp") is not True:
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _preferred_mtp(entry: dict, status: dict, edit_draft: bool | None = None) -> bool | None:
+    settings = _gui_settings()
+    if settings is None or entry.get("supportsMtp") is not True:
+        return None
+    if settings.get("engineUseMtp") is not True:
         return False
     if edit_draft is not None:
         return not edit_draft
@@ -204,12 +213,13 @@ def _preferred_mtp(entry: dict, status: dict, edit_draft: bool | None = None) ->
     return not (entry.get("supportsEditDraft") is True and status.get("defaultEditDraft") is True)
 
 
-def _selection(entry: dict, state: dict, messages: list[dict], context: int, profile: dict | None) -> dict:
+def _selection(entry: dict, state: dict, messages: list[dict], context: int, profile: dict | None,
+               parallel: int | None, occupied: int) -> dict:
     model = entry["id"]
     same_model = (state.get("model") or {}).get("id") == model
     has_images = any(message.get("images") for message in messages)
     profile_settings = profile or {}
-    keep_vision = profile is None and same_model and state.get("vision")
+    keep_vision = (profile is None or occupied > 0) and same_model and state.get("vision")
     vision = bool(entry.get("supportsImages") and profile_settings.get(
         "vision", has_images or keep_vision,
     ))
@@ -217,6 +227,8 @@ def _selection(entry: dict, state: dict, messages: list[dict], context: int, pro
         raise EngineError("Enable vision for this model in Kasalix Engine Settings to use image attachments.")
     selection = {"model": model, "context": _requested_context(entry, profile_settings.get("context", context)),
                  "vision": vision}
+    if parallel is not None and type(state.get("parallelRequests")) is int:
+        selection["parallelRequests"] = parallel
     mtp = profile_settings.get("mtp") if entry.get("supportsMtp") is True else None
     edit_draft = profile_settings.get("editDraft") if entry.get("supportsEditDraft") is True else None
     if edit_draft is None and profile is not None:
@@ -241,32 +253,82 @@ def _selection(entry: dict, state: dict, messages: list[dict], context: int, pro
     return selection
 
 
-async def _ready(client: httpx.AsyncClient, state: dict, selection: dict) -> dict:
-    instance = state["instanceId"]
+def _settings_match(status: dict, selection: dict) -> bool:
+    if (status.get("model") or {}).get("id") != selection["model"]:
+        return False
+    applied = {"vision": False, "mtp": False, "editDraft": False, "tuning": {}, **status}
+    return all(applied.get(key) == value for key, value in selection.items() if key != "model")
 
-    def desired(status: dict) -> bool:
-        if (status.get("model") or {}).get("id") != selection["model"]:
-            return False
-        applied = {"vision": False, "mtp": False, "editDraft": False, "tuning": {}, **status}
-        return all(applied.get(key) == value for key, value in selection.items() if key != "model")
 
-    if state.get("generating") or (state.get("phase") == "loading" and not desired(state)):
-        raise EngineError("Kasalix AI Engine is busy with another request. Try again when it finishes.")
-    if not desired(state) or state.get("phase") not in ("ready", "loading"):
-        response = await client.post("/api/model", json=selection, timeout=10)
-        await _check(response)
-        state = await _status(client, instance)
+@asynccontextmanager
+async def _queued_admission(on_waiting):
+    async def report_wait() -> None:
+        while True:
+            on_waiting()
+            await asyncio.sleep(1)
+
+    ticker = asyncio.create_task(report_wait()) if on_waiting else None
     try:
-        async with asyncio.timeout(300):
-            while True:
-                if desired(state) and state.get("phase") == "ready" and not state.get("generating"):
-                    return state
-                if state.get("phase") == "error":
-                    raise EngineError(_error(state, "Kasalix AI Engine could not load the model."))
-                await asyncio.sleep(0.4)
-                state = await _status(client, instance)
-    except TimeoutError as error:
-        raise EngineError("Kasalix AI Engine did not finish loading the model in time.") from error
+        async with _admission:
+            yield
+    finally:
+        if ticker:
+            ticker.cancel()
+
+
+@asynccontextmanager
+async def _reserve_slot(client: httpx.AsyncClient, instance: str, entry: dict, messages: list[dict],
+                        context: int, profile: dict | None, opts: StreamOptions):
+    gui = _gui_settings()
+    preferred = (gui or {}).get("engineParallelRequests")
+    parallel = preferred if type(preferred) is int and 1 <= preferred <= 4 else (1 if gui is not None else None)
+    load_deadline = None
+    submitted = None
+
+    # Only admission and model selection are serialized. Reservations include
+    # requests whose HTTP headers have not arrived, so a reload cannot race them.
+    async with _queued_admission(opts.on_waiting_for_engine):
+        while True:
+            state = await _status(client, instance)
+            reported = state.get("activeRequests")
+            active = reported if type(reported) is int and reported >= 0 else int(bool(state.get("generating")))
+            local = _reserved.get(instance, 0)
+            occupied = max(active, local)
+            count = state.get("parallelRequests")
+            capacity = count if type(count) is int and 1 <= count <= 4 else 1
+            selection = _selection(entry, state, messages, context, profile, parallel, occupied)
+            phase = state.get("phase")
+            matches = _settings_match(state, selection)
+
+            if matches and phase == "ready" and occupied < capacity:
+                _reserved[instance] = local + 1
+                break
+            if phase == "error" and submitted is not None:
+                raise EngineError(_error(state, "Kasalix AI Engine could not load the model."))
+            if phase == "loading" or (submitted is not None and phase == "idle"):
+                if load_deadline is None:
+                    load_deadline = monotonic() + 300
+                if monotonic() >= load_deadline:
+                    raise EngineError("Kasalix AI Engine did not finish loading the model in time.")
+            elif not occupied and (phase != "ready" or not matches):
+                response = await client.post("/api/model", json=selection, timeout=10)
+                if response.status_code != 409:
+                    await _check(response)
+                    submitted = selection
+                    load_deadline = monotonic() + 300
+                    continue
+            else:
+                load_deadline = None
+            await asyncio.sleep(_poll_interval)
+
+    try:
+        yield state, selection
+    finally:
+        remaining = _reserved[instance] - 1
+        if remaining:
+            _reserved[instance] = remaining
+        else:
+            _reserved.pop(instance)
 
 
 def _reply_usage(event: dict) -> EngineUsage | None:
@@ -318,55 +380,76 @@ async def generate(model: str, messages: list[dict], on_chunk, opts: StreamOptio
     if opts.on_usage:
         opts.on_usage(None, True)
 
+    async def completion_body(client: httpx.AsyncClient, status: dict, selection: dict,
+                              entry: dict, generation: dict) -> dict:
+        wire_messages = _messages(messages, selection["vision"])
+        loaded_model = status["model"]
+        efforts = loaded_model.get("reasoningEfforts", entry.get("reasoningEfforts"))
+        effort = opts.reasoning_effort if isinstance(efforts, list) and opts.reasoning_effort in efforts else None
+        reports_thinking = "supportsThinking" in entry or "supportsThinking" in loaded_model
+        thinking = _thinking_capability(loaded_model)
+        if thinking is None:
+            thinking = _thinking_capability(entry)
+        if effort is None and opts.think is True and thinking is None and reports_thinking:
+            thinking = await _probe_thinking(client, model)
+        body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
+                "cache_prompt": generation.get("cache_prompt", True)}
+        if opts.conversation_id:
+            body["conversationId"] = opts.conversation_id
+            if opts.on_usage:
+                # The engine relays native progress and timing chunks from llama-server.
+                body.update(return_progress=True, timings_per_token=True)
+        if effort is not None:
+            body["reasoning_effort"] = effort
+        elif thinking is not False:
+            # Older engines accept the flag but do not expose capability metadata.
+            can_enable_thinking = thinking is True or not reports_thinking
+            body["chat_template_kwargs"] = {"enable_thinking": opts.think is True and can_enable_thinking}
+        if isinstance(opts.output_format, dict):
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "chat_response", "schema": opts.output_format,
+            }}
+        elif opts.output_format == "json":
+            body["response_format"] = {"type": "json_object"}
+        for key, default in (("temperature", opts.temperature), ("top_p", opts.top_p)):
+            value = generation.get(key, default)
+            if value is not None:
+                body[key] = value
+        return body
+
+    @asynccontextmanager
+    async def open_reply(client: httpx.AsyncClient, instance: str, entry: dict, profile: dict | None):
+        nonlocal target
+        while True:
+            async with _reserve_slot(client, instance, entry, messages, context, profile, opts) as (state, selection):
+                body = await completion_body(client, state, selection, entry, profile or {})
+                latest = await _status(client, instance)
+                if latest.get("phase") == "ready" and _settings_match(latest, selection):
+                    target = (client, instance)
+                    try:
+                        async with client.stream("POST", "/v1/chat/completions", json=body) as response:
+                            if response.status_code != 409:
+                                await _check(response)
+                                yield response, latest
+                                return
+                    finally:
+                        target = None
+            # A request from the desktop Engine app may have taken the last
+            # slot after our status check. Recheck before retrying the POST.
+            if opts.on_waiting_for_engine:
+                opts.on_waiting_for_engine()
+            await asyncio.sleep(_poll_interval)
+
     async def run() -> None:
-        nonlocal target, finish_reason
-        async with _generation, _connect() as (client, status):
+        nonlocal finish_reason
+        async with _connect() as (client, state):
             entry = next((m for m in await _models(client) if m["id"] == model), None)
             if entry is None:
                 raise EngineError("Choose an available Kasalix model. Add GGUF models in the engine app.")
             profile = _model_profiles().get(model)
-            selection = _selection(entry, status, messages, context, profile)
-            wire_messages = _messages(messages, selection["vision"])
-            status = await _ready(client, status, selection)
-            generation = profile or {}
-            loaded_model = status["model"]
-            efforts = loaded_model.get("reasoningEfforts", entry.get("reasoningEfforts"))
-            effort = opts.reasoning_effort if isinstance(efforts, list) and opts.reasoning_effort in efforts else None
-            reports_thinking = "supportsThinking" in entry or "supportsThinking" in loaded_model
-            thinking = _thinking_capability(loaded_model)
-            if thinking is None:
-                thinking = _thinking_capability(entry)
-            if effort is None and opts.think is True and thinking is None and reports_thinking:
-                thinking = await _probe_thinking(client, model)
-            body = {"model": model, "requestId": request_id, "stream": True, "messages": wire_messages,
-                    "cache_prompt": generation.get("cache_prompt", True)}
-            if opts.conversation_id:
-                body["conversationId"] = opts.conversation_id
-                if opts.on_usage:
-                    # The engine relays native progress and timing chunks from llama-server.
-                    body.update(return_progress=True, timings_per_token=True)
-            if effort is not None:
-                body["reasoning_effort"] = effort
-            elif thinking is not False:
-                # Older engines accept the flag but do not expose capability metadata.
-                can_enable_thinking = thinking is True or not reports_thinking
-                body["chat_template_kwargs"] = {"enable_thinking": opts.think is True and can_enable_thinking}
-            if isinstance(opts.output_format, dict):
-                body["response_format"] = {"type": "json_schema", "json_schema": {
-                    "name": "chat_response", "schema": opts.output_format,
-                }}
-            elif opts.output_format == "json":
-                body["response_format"] = {"type": "json_object"}
-            for key, default in (("temperature", opts.temperature), ("top_p", opts.top_p)):
-                value = generation.get(key, default)
-                if value is not None:
-                    body[key] = value
-            await _status(client, status["instanceId"])
-            target = (client, status["instanceId"])
             usage = None
             last_progress_at = float("-inf")
-            async with client.stream("POST", "/v1/chat/completions", json=body) as response:
-                await _check(response)
+            async with open_reply(client, state["instanceId"], entry, profile) as (response, status):
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue

@@ -441,6 +441,10 @@ const stageIcons: Record<string, LucideIcon> = {
 };
 
 const stageLabels: Record<string, string> = {
+ 'work:thinking': 'Thinking',
+ 'work:reading': 'Reading an Office file',
+ 'work:writing': 'Preparing an Office file',
+ 'work:complete': 'Finishing',
  // Agent loop (auto-apply mode)
  'agent:thinking': 'Thinking',
  'agent:plan': 'Creating a plan',
@@ -568,6 +572,10 @@ function TimelineRow({ event, isStreaming, isLast }: { event: TimelineEvent; isS
    count_lines: Ruler, glob: Search, multi_edit: Scissors, edit_lines: Scissors, edit_section: Scissors,
    delegate_to_subagent: Bot, browser: Globe,
    read_image: Eye, find_references: Search, refactor_rename: PenLine, gen_image: ImageIcon, draw_image: Palette,
+   inspect_work_file: FileText, create_work_file: FilePlus2, edit_work_file: PenLine,
+ };
+ const workToolLabels: Record<string, string> = {
+   inspect_work_file: 'Read Office file', create_work_file: 'Create Office file', edit_work_file: 'Revise Office file',
  };
  const ToolIcon = toolIcons[event.tool] || Wrench;
  const clickable = hasResult && event.type === 'tool';
@@ -577,7 +585,7 @@ function TimelineRow({ event, isStreaming, isLast }: { event: TimelineEvent; isS
      onClick={clickable ? () => setExpanded((v) => !v) : undefined}
    >
      <span className="text-gray-600 flex-shrink-0 flex"><ToolIcon size={10} /></span>
-     <span className="text-[#4a9988] flex-shrink-0 font-medium">{event.tool}</span>
+     <span className="text-[#4a9988] flex-shrink-0 font-medium">{workToolLabels[event.tool] || event.tool}</span>
      {event.type === 'tool' && event.args && <span className="truncate text-gray-500 min-w-0">{event.args}</span>}
      {!clickable && event.type === 'tool' && event.status === 'error' && <span className="ml-auto text-[#c44] text-[10px] flex-shrink-0">failed</span>}
      {clickable && (

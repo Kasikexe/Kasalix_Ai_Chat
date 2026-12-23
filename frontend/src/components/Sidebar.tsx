@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { MessageSquare, Plus, Trash2, Edit2, X, Check, Menu, Wrench, Search, FolderOpen, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
+import { BriefcaseBusiness, MessageSquare, Plus, Trash2, Edit2, X, Check, Menu, Wrench, Search, FolderOpen, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
 import type { Conversation, ConversationMode, PluginMode } from '../types';
 import type { UserProfile } from '../types';
 import { UserBadge } from './UserBadge';
@@ -215,6 +215,17 @@ export function Sidebar({
  BETA
  </span>
  </button>
+ <button
+ type="button"
+ onClick={() => onModeChange('work')}
+ aria-pressed={mode === 'work'}
+ className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+ mode === 'work' ? 'bg-[#174b4f] text-white shadow-sm' : 'text-gray-400 hover:text-gray-200'
+ }`}
+ >
+ <BriefcaseBusiness size={14} />
+ Work
+ </button>
  </div>
 
  {pluginModes.length > 0 && <div className="mx-3 mt-2 grid grid-cols-2 gap-1">
@@ -231,7 +242,7 @@ export function Sidebar({
  className="mx-3 mt-2 flex items-center gap-2 px-3 py-2.5 bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors border border-gray-700 text-sm"
  >
  <Plus size={16} />
- <span>{mode === 'agent' ? 'New agent session' : 'New chat'}</span>
+ <span>{mode === 'agent' ? 'New agent session' : mode === 'work' ? 'New Work session' : 'New chat'}</span>
  </button>}
 
  {/* Search */}
@@ -273,6 +284,7 @@ export function Sidebar({
  ? `No results for"${searchQuery}"`
  : mode === 'agent'
  ? 'No agent sessions yet.'
+ : mode === 'work' ? 'No Work sessions yet.'
  : 'No conversations yet.'}
  </p>
  );

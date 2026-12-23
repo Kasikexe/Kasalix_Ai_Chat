@@ -165,7 +165,7 @@ class StreamOptions:
         "signal", "temperature", "top_p", "max_tokens", "think",
         "on_thinking", "base_url", "api_key", "on_metrics", "output_format", "on_finish_reason", "on_tool_delta",
         "reasoning_effort",
-        "conversation_id", "on_usage",
+        "conversation_id", "on_usage", "local_only", "on_waiting_for_engine",
     )
 
     def __init__(
@@ -185,6 +185,8 @@ class StreamOptions:
         reasoning_effort: str | None = None,
         conversation_id: str | None = None,
         on_usage: Callable[[EngineUsage | None, bool], None] | None = None,
+        local_only: bool = False,
+        on_waiting_for_engine: Callable[[], None] | None = None,
     ) -> None:
         self.signal = signal
         self.temperature = temperature
@@ -194,6 +196,8 @@ class StreamOptions:
         self.reasoning_effort = reasoning_effort
         self.conversation_id = conversation_id
         self.on_usage = on_usage
+        self.local_only = local_only
+        self.on_waiting_for_engine = on_waiting_for_engine
         self.on_thinking = on_thinking
         self.base_url = base_url
         self.api_key = api_key
@@ -366,7 +370,7 @@ async def _stream_response(
     eval_duration_ns = 0
 
     timeout = httpx.Timeout(120.0 if opts.api_key else None, read=120.0 if opts.api_key else None)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, **({"trust_env": False} if opts.local_only else {})) as client:
         # Stop must work even when the stream is STALLED (no chunks arriving —
         # the model silently thinking, a wedged connection). The per-chunk
         # signal check inside the read loop can't fire without data, so a

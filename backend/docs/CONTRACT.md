@@ -55,6 +55,8 @@ that request. The app defaults to thinking off whenever the model supports it.
 - `chunk` `{content}` — streamed assistant text
 - `thinking` `{content}` — reasoning tokens (thinking models)
 - `engine_usage` `{conversationId, usage: {contextUsage, promptCache?}}` — context and prompt-cache counts from the completed Engine reply, also saved with the assistant message
+
+The Server App's Kasalix Engine Settings can save a limit of 1–4 parallel replies. The provider lets compatible requests share a loaded model and waits for capacity before starting a reply. Changes that require reloading the shared model wait for all active requests to finish. Older Engines use one slot. The context reported in each reply is that reply's own budget.
 - `engine_usage_progress` `{conversationId, usage}` — measurements from the active model call or a completed Koding round, shown immediately and kept separate from the saved final metrics
 - `stage` `{stage}` — e.g. `chat:thinking`, `tool:executing`, `image:generating`, `agent:planning`, `agent:working`, `agent:reviewing`, `vision:analyzing`, `code:writing`, `summary:writing`
 - `agent_tool` `{tool, args}`

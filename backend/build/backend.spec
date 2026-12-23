@@ -13,6 +13,7 @@ logic stays almost unchanged.
 """
 
 import os
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 block_cipher = None
 
@@ -20,10 +21,9 @@ a = Analysis(
     ["../run_server.py"],
     pathex=[".."],
     binaries=[],
-    datas=[
-        # Templates/static shipped inside the package (kept inline in TS — the
-        # Python port renders the download page from code, so no extra data
-        # files are strictly required).
+    datas=collect_data_files("docx") + collect_data_files("pptx") + [
+        item for package in ("python-docx", "python-pptx", "openpyxl")
+        for item in copy_metadata(package, recursive=True)
     ],
     hiddenimports=[
         "uvicorn",

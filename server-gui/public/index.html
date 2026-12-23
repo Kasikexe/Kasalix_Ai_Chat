@@ -18,7 +18,7 @@
         </svg>
         <div>
           <h1>Kasalix AI Chat</h1>
-          <span class="header-version" id="versionDisplay">v0.15.0</span>
+          <span class="header-version" id="versionDisplay">v0.16.0</span>
         </div>
       </div>
     </div>
@@ -73,6 +73,7 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       Ollama
     </button>
+    <button class="tab" data-view="engine-catalog" data-provider="kasalix">Model Catalog</button>
     <button class="tab" data-view="kasalix">Kasalix Engine Settings</button>
   </nav>
 
@@ -694,7 +695,7 @@
             <input type="text" id="catalogSearchInput" class="apikeys-input" placeholder="Search models — e.g. qwen3, llama, phi, uncensored..." autocomplete="off" spellcheck="false" style="width:100%;border:none;background:transparent;font-size:14px;" />
             <div class="catalog-suggestions" id="catalogSuggestions" style="display:none;"></div>
           </div>
-          <button class="btn-icon" id="catalogRefreshBtn" title="Refresh installed models">
+          <button class="btn-icon" id="catalogRefreshBtn" title="Refresh model catalog" aria-label="Refresh model catalog">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>
         </div>
@@ -704,7 +705,7 @@
       <div class="card" id="catalogInstalledSection">
         <div class="card-title">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-          Installed on this machine
+          <span id="catalogListHeading">Installed on this machine</span>
           <span class="catalog-db-badge" id="catalogDbSource"></span>
         </div>
         <div id="catalogInstalledList" class="model-catalog-list">
@@ -829,6 +830,17 @@
     </div>
   </div>
 
+  <div class="view" id="view-engine-catalog" style="display:none">
+    <div class="view-header">
+      <div class="view-title-row">
+        <div><h2>Model Catalog</h2><p>GGUF models and quantizations optimized for Kasalix AI Engine.</p></div>
+      </div>
+    </div>
+    <div id="engineCatalogHost" class="engine-catalog-content">
+      <p class="apikeys-hint" id="engineCatalogStatus" role="status" hidden></p>
+    </div>
+  </div>
+
   <div class="view" id="view-kasalix" style="display:none">
     <div class="view-header">
       <div class="view-title-row"><div><h2>Kasalix Engine Settings</h2><p id="engineSessionStatus"></p></div></div>
@@ -862,7 +874,12 @@
         </div>
       </section>
       <section class="card engine-settings-card">
-        <h3>Model acceleration</h3>
+        <h3>Model performance</h3>
+        <label for="engineParallelRequests">Maximum parallel replies</label>
+        <select class="ollama-setting-select" id="engineParallelRequests" aria-describedby="engineParallelHelp" disabled>
+          <option value="1">1</option>
+        </select>
+        <p id="engineParallelHelp">Open an up-to-date Kasalix AI Engine to change the reply limit.</p>
         <div class="toggle-row">
           <span id="engineMtpLabel">USE MTP when possible</span>
           <button type="button" class="toggle" id="engineMtp" role="switch" aria-checked="false"

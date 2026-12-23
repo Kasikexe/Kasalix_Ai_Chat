@@ -1,11 +1,11 @@
 export type Role = 'user' | 'assistant' | 'system' | 'activity';
-export type ConversationMode = 'chat' | 'agent';
+export type ConversationMode = 'chat' | 'agent' | 'work';
 
 export interface PluginMode {
   id: string;
   pluginId: string;
   name: string;
-  baseMode: ConversationMode;
+  baseMode: Exclude<ConversationMode, 'work'>;
   memory?: 'none' | 'per-item';
   theme: { accent?: string; background?: string; surface?: string; text?: string };
   welcome: { type: 'card-list'; title: string; description: string; items: { id: string; label: string; description: string; message: string; instructions?: string; backendAction?: string | null; payload?: Record<string, unknown> }[] };
@@ -34,6 +34,35 @@ export interface EngineUsage {
   contextUsage: { usedTokens: number; limitTokens: number; promptTokens: number; generatedTokens: number };
   promptCache?: PromptCache;
   sessionPromptCache?: PromptCache;
+}
+
+export interface WorkFile {
+  id: string;
+  name: string;
+  format: 'pptx' | 'docx' | 'xlsx';
+  source: 'upload' | 'created' | 'revised';
+  parentId: string | null;
+  size: number;
+  createdAt: number;
+}
+
+export interface WorkPreviewCell {
+  cell: string;
+  text: string;
+}
+
+export interface WorkFilePreview {
+  format: WorkFile['format'];
+  offset: number;
+  total: number;
+  items: { index: number; label: string; text?: string; rows?: WorkPreviewCell[][]; rowCount?: number }[];
+}
+
+export interface WorkSheetPreview {
+  sheet: string;
+  offset: number;
+  total: number;
+  rows: WorkPreviewCell[][];
 }
 
 export interface Message {
@@ -65,6 +94,7 @@ export interface Message {
   /** Pages the web search used for this reply (source links under the answer) */
   sources?: SearchSource[];
   engineUsage?: EngineUsage;
+  workFiles?: WorkFile[];
 }
 
 export interface Conversation {
@@ -100,6 +130,7 @@ export interface LiveConversationRun {
   timeline?: TimelineEvent[];
   engineUsage?: EngineUsage;
   approval?: ToolApproval | null;
+  workFiles?: WorkFile[];
 }
 
 export interface ToolApproval {

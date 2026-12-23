@@ -12,6 +12,9 @@ from app.routes.models import list_models
 
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
+    monkeypatch.setattr(kasalix_client, "_admission", asyncio.Lock())
+    monkeypatch.setattr(kasalix_client, "_reserved", {})
+    monkeypatch.setattr(kasalix_client, "_poll_interval", 0.005)
     monkeypatch.setenv("KASALIX_LOCAL_ENGINE", "kasalix")
     monkeypatch.delenv("KASALIX_ENGINE_URL", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
@@ -33,6 +36,162 @@ def mock_engine(monkeypatch, handler):
         return real_client(transport=httpx.MockTransport(handler), **options)
 
     monkeypatch.setattr(kasalix_client.httpx, "AsyncClient", client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_parallel", [True, False])
+async def test_reply_slots_share_model_and_stop_only_the_target(engine, monkeypatch, tmp_path, supports_parallel):
+    settings = tmp_path / "gui-settings.json"
+    settings.write_text(json.dumps({"engineParallelRequests": 2}))
+    monkeypatch.setenv("KASALIX_SERVER_GUI_SETTINGS", str(settings))
+    model = {"id": "shared.gguf"}
+    state = {"apiVersion": 1, "instanceId": "engine-a", "phase": "idle", "model": None}
+    if supports_parallel:
+        state["parallelRequests"] = 1
+    expected_slots = 2 if supports_parallel else 1
+    selections = []
+    sent = {}
+    active = set()
+    stopped = []
+    labels = ["first", "second", "cancelled", "last"]
+    entered = {label: asyncio.Event() for label in labels}
+    release = {label: asyncio.Event() for label in labels}
+    signals = {label: asyncio.Event() for label in labels}
+
+    async def handle(request):
+        if request.url.path == "/api/status":
+            counts = {"activeRequests": len(active)} if supports_parallel else {}
+            return httpx.Response(200, json={**state, **counts, "generating": bool(active)})
+        if request.url.path == "/api/models":
+            return httpx.Response(200, json={"models": [model]})
+        body = json.loads(request.content)
+        if request.url.path == "/api/model":
+            assert not active
+            selections.append(body)
+            assert body.get("parallelRequests") == (2 if supports_parallel else None)
+            state.update({**body, "model": model, "phase": "ready", "activeContext": body["context"]})
+            return httpx.Response(202, json=state)
+        if request.url.path == "/api/stop":
+            stopped.append(body["id"])
+            return httpx.Response(200, json={"ok": True})
+
+        assert request.url.path == "/v1/chat/completions"
+        label = body["conversationId"]
+        sent[label] = body["requestId"]
+        active.add(label)
+        assert len(active) <= expected_slots
+        entered[label].set()
+        try:
+            # Delay HTTP headers, as the real Engine can do before prompt processing.
+            await release[label].wait()
+        finally:
+            active.remove(label)
+        data = {"choices": [{"delta": {"content": label}, "finish_reason": "stop"}]}
+        return httpx.Response(200, text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n")
+
+    mock_engine(monkeypatch, handle)
+    tasks = {}
+
+    def start(label):
+        tasks[label] = asyncio.create_task(kasalix_client.generate(
+            model["id"], [{"role": "user", "content": "Hello"}], None,
+            StreamOptions(signal=signals[label], conversation_id=label), 4096,
+        ))
+
+    try:
+        start("first")
+        await asyncio.wait_for(entered["first"].wait(), 2)
+        if supports_parallel:
+            start("second")
+            await asyncio.wait_for(entered["second"].wait(), 2)
+        start("cancelled")
+        await asyncio.sleep(.035)
+        assert not entered["cancelled"].is_set()
+        signals["cancelled"].set()
+        await asyncio.wait_for(tasks["cancelled"], 2)
+        assert not stopped
+        start("last")
+        await asyncio.sleep(.025)
+        assert not entered["last"].is_set()
+        signals["first"].set()
+        await asyncio.wait_for(tasks["first"], 2)
+        assert stopped == [sent["first"]]
+        await asyncio.wait_for(entered["last"].wait(), 2)
+        if supports_parallel:
+            assert "second" in active
+            release["second"].set()
+            assert (await asyncio.wait_for(tasks["second"], 2))["content"] == "second"
+        release["last"].set()
+        assert (await asyncio.wait_for(tasks["last"], 2))["content"] == "last"
+        assert len(set(sent.values())) == expected_slots + 1 and len(selections) == 1
+    finally:
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_changed_slot_limit_waits_for_active_reply_and_retries_capacity_conflict(engine, monkeypatch, tmp_path):
+    settings = tmp_path / "gui-settings.json"
+    settings.write_text(json.dumps({"engineParallelRequests": 2}))
+    monkeypatch.setenv("KASALIX_SERVER_GUI_SETTINGS", str(settings))
+    model = {"id": "shared.gguf"}
+    state = {"apiVersion": 1, "instanceId": "engine-a", "phase": "ready", "model": model,
+             "context": 4096, "activeContext": 4096, "parallelRequests": 2}
+    release = asyncio.Event()
+    first_started = asyncio.Event()
+    external_statuses = 0
+    attempts = []
+    selections = []
+
+    async def handle(request):
+        nonlocal external_statuses
+        if request.url.path == "/api/status":
+            occupied = int(first_started.is_set() and not release.is_set()) + int(external_statuses > 0)
+            external_statuses = max(0, external_statuses - 1)
+            return httpx.Response(200, json={**state, "activeRequests": occupied, "generating": bool(occupied)})
+        if request.url.path == "/api/models":
+            return httpx.Response(200, json={"models": [model]})
+        body = json.loads(request.content)
+        if request.url.path == "/api/model":
+            assert release.is_set()
+            selections.append(body)
+            state["parallelRequests"] = body["parallelRequests"]
+            return httpx.Response(202, json=state)
+        assert request.url.path == "/v1/chat/completions"
+        if body["conversationId"] == "first":
+            first_started.set()
+            await release.wait()
+        else:
+            attempts.append(body["requestId"])
+            if len(attempts) == 1:
+                # The desktop Engine took the slot between status and submission.
+                external_statuses = 5
+                return httpx.Response(409, json={"error": "All reply slots are in use."})
+            assert external_statuses == 0
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    mock_engine(monkeypatch, handle)
+    messages = [{"role": "user", "content": "Hello"}]
+    first = asyncio.create_task(kasalix_client.generate(model["id"], messages, None, StreamOptions(conversation_id="first"), 4096))
+    second = None
+    try:
+        await asyncio.wait_for(first_started.wait(), 2)
+        settings.write_text(json.dumps({"engineParallelRequests": 1}))
+        second = asyncio.create_task(kasalix_client.generate(model["id"], messages, None, StreamOptions(conversation_id="second"), 4096))
+        await asyncio.sleep(.035)
+        assert not selections and not attempts
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 2)
+        assert [selection["parallelRequests"] for selection in selections] == [1]
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+    finally:
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

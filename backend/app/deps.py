@@ -40,6 +40,7 @@ SESSION_PROTECTED_PATHS = [
     "/api/memory",
     "/api/attachments",
     "/api/session-logs",
+    "/api/work",
 ]
 
 

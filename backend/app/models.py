@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Literal, NotRequired, TypedDict
 
 Role = Literal["user", "assistant", "system"]
-ConversationMode = Literal["chat", "agent"]
+ConversationMode = Literal["chat", "agent", "work"]
 
 
 class ContextUsage(TypedDict):
@@ -39,6 +39,16 @@ class ToolActivity(TypedDict):
     status: Literal["running", "done", "error"]
 
 
+class WorkFile(TypedDict):
+    id: str
+    name: str
+    format: Literal["docx", "pptx", "xlsx"]
+    source: Literal["upload", "created", "revised"]
+    parentId: str | None
+    size: int
+    createdAt: int
+
+
 class Message(TypedDict, total=False):
     role: Role
     content: str
@@ -54,6 +64,7 @@ class Message(TypedDict, total=False):
     evalCount: int
     generatedBy: str
     modelSource: str
+    workFiles: list[WorkFile]
 
 
 class AgentResumeState(TypedDict, total=False):

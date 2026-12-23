@@ -761,6 +761,10 @@ function setupIPC() {
     catch (error) { return { success: false, error: error.message }; }
   };
   ipcMain.handle('engine-status', engineAction(engineManager.status));
+  ipcMain.handle('engine-installed-models', engineAction(engineManager.getInstalledModels));
+  ipcMain.handle('engine-bundled-catalog', engineAction(async () => (
+    JSON.parse(await fs.promises.readFile(path.join(__dirname, 'public', 'kasalix-model-catalog.json'), 'utf8'))
+  )));
   ipcMain.handle('engine-model-settings', engineAction(engineManager.getModelSettings));
   ipcMain.handle('engine-save-model-settings', engineAction(engineManager.saveModelSettings));
   ipcMain.handle('engine-release', engineAction(engineManager.updateInfo));

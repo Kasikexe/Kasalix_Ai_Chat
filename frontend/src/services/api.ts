@@ -1,5 +1,6 @@
 import { loadKodingActionSettings } from '../utils/kodingActionSettings';
 import type { Conversation, ConversationMode, ConversationTurn, LiveConversationRun, EngineUsage, Message, OllamaModel, FileEntry, MemoryData, SearchSource, PluginMode, ReasoningSelection, ReasoningPreferences, KodingPlanMode, KodingToolPermission } from '../types';
+import type { WorkFile, WorkFilePreview, WorkSheetPreview } from '../types';
 
 export interface ToolCallingTest {
   model: string;
@@ -316,6 +317,31 @@ export function clearImageCache(): void {
 
 
 export const api = {
+  async listWorkFiles(conversationId: string, signal?: AbortSignal): Promise<WorkFile[]> {
+    const url = `${API_BASE}/work/${encodeURIComponent(conversationId)}/files`;
+    const result = await handleResponse<{ files: WorkFile[] }>(await fetch(url, authedFetch(url, { signal })));
+    return result.files;
+  },
+  async uploadWorkFile(conversationId: string, file: File): Promise<WorkFile> {
+    const params = new URLSearchParams({ filename: file.name });
+    const url = `${API_BASE}/work/${encodeURIComponent(conversationId)}/files?${params}`;
+    const result = await handleResponse<{ file: WorkFile }>(await fetch(url, authedFetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+    })));
+    return result.file;
+  },
+  async previewWorkFile(conversationId: string, fileId: string, offset: number, signal?: AbortSignal, sheet?: string): Promise<WorkFilePreview | WorkSheetPreview> {
+    const params = new URLSearchParams({ offset: String(offset) });
+    if (sheet) params.set('sheet', sheet);
+    const url = `${API_BASE}/work/${encodeURIComponent(conversationId)}/files/${encodeURIComponent(fileId)}/preview?${params}`;
+    return handleResponse(await fetch(url, authedFetch(url, { signal })));
+  },
+  async downloadWorkFile(conversationId: string, fileId: string): Promise<Blob> {
+    const url = `${API_BASE}/work/${encodeURIComponent(conversationId)}/files/${encodeURIComponent(fileId)}`;
+    const response = await fetch(url, authedFetch(url));
+    if (!response.ok) await handleResponse(response);
+    return response.blob();
+  },
   async closeKodingBrowser(conversationId: string): Promise<void> {
     await handleResponse(await fetch(`${API_BASE}/chat/browser-close`, authedFetch(`${API_BASE}/chat/browser-close`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversationId }),
@@ -774,6 +800,7 @@ streamChat(
     /** Fired when the reply finishes with Ollama's real generation stats */
     onMetrics?: (m: { evalCount: number; evalDurationMs: number; tokensPerSecond: number }) => void;
     onEngineUsage?: (conversationId: string, usage: EngineUsage, final: boolean) => void;
+    onWorkFile?: (file: WorkFile) => void;
     /** Pages a web search used for this reply — shown as source links */
     onSources?: (sources: SearchSource[]) => void;
     /** Agent mode: fired when the planning phase produces a plan */
@@ -825,7 +852,12 @@ streamChat(
   };
 
   try {
-    const res = await fetch(`${API_BASE}/chat`, authedFetch(`${API_BASE}/chat`, {
+    // CapacitorHttp buffers POST responses. Work needs the WebView's
+    // streaming fetch so thinking and tool progress arrive before completion.
+    const streamFetch = mode === 'work'
+      ? (window as Window & { CapacitorWebFetch?: typeof fetch }).CapacitorWebFetch ?? fetch
+      : fetch;
+    const request = authedFetch(`${API_BASE}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -849,7 +881,9 @@ streamChat(
         turn,
       }),
       signal: controller.signal,
-    }));
+    });
+    if (mode === 'work') request.credentials = 'omit'; // The explicit Bearer header authenticates cross-origin Work streams.
+    const res = await streamFetch.call(window, `${API_BASE}/chat`, request);
 
     // Headers arrived — the server is alive. Switch to the idle watchdog.
     if (headerTimer) { clearTimeout(headerTimer); headerTimer = null; }
@@ -887,6 +921,7 @@ streamChat(
             case 'stage': callbacks.onStage(parsed.stage); break;
             case 'agent_tool': callbacks.onAgentTool?.({ tool: parsed.tool, args: parsed.args || {} }); break;
             case 'agent_tool_result': callbacks.onToolResult?.({ tool: parsed.tool, ok: !!parsed.ok, output: parsed.output || '' }); break;
+            case 'work_file': callbacks.onWorkFile?.(parsed.file); break;
             case 'agent_browser_action': void handleBrowserAction(parsed, signal); break;
             case 'file_written': callbacks.onFileWritten?.({ path: parsed.path, changeType: parsed.changeType, originalContent: parsed.originalContent, expectedContent: parsed.expectedContent, snapshotAvailable: parsed.snapshotAvailable }); break;
             case 'agent_command': callbacks.onAgentCommand?.({ command: parsed.command, output: parsed.output, failed: !!parsed.failed }); break;

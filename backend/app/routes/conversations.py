@@ -146,6 +146,8 @@ async def update_one(conv_id: str, request: Request) -> dict:
     try:
         owner_id = user_id_from_request(request)
         updates = await request.json()
+        for immutable in ("id", "ownerId", "mode"):
+            updates.pop(immutable, None)
         updates.pop("remoteRuns", None)
         updates.pop("sessionPromptCache", None)
         conv = await update_conversation(conv_id, owner_id, updates)
@@ -159,6 +161,7 @@ async def update_one(conv_id: str, request: Request) -> dict:
 @router.delete("/{conv_id}")
 async def delete_one(conv_id: str, request: Request) -> dict:
     owner_id = user_id_from_request(request)
+    conversation = await get_conversation(conv_id, owner_id)
     ok = await delete_conversation(conv_id, owner_id)
     if not ok:
         return JSONResponse({"error": "Not found"}, status_code=404)
@@ -168,6 +171,10 @@ async def delete_one(conv_id: str, request: Request) -> dict:
     active = active_runs.get(conv_id)
     if active and active.get("ownerId") == owner_id:
         active["signal"].set()
+    if conversation and conversation.get("mode") == "work":
+        from ..services.work_files import delete_files
+
+        await delete_files(conv_id, owner_id)
     await close_conversation_resources(owner_id, conv_id)
     return {"success": True}
 

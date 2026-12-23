@@ -55,6 +55,7 @@ let state = {
   engine: 'ollama',
   startupEngine: 'ask',
   engineContext: 4096,
+  engineParallelRequests: 1,
   engineUseMtp: false,
   autoDownloadEngineUpdates: true,
 };
@@ -70,6 +71,9 @@ async function loadGuiSettings() {
       state.engineContext = Math.min(saved.engineContext, Number($('engineContext').max));
     }
     state.autoDownloadEngineUpdates = saved.autoDownloadEngineUpdates !== false;
+    if (Number.isInteger(saved.engineParallelRequests) && saved.engineParallelRequests >= 1 && saved.engineParallelRequests <= 4) {
+      state.engineParallelRequests = saved.engineParallelRequests;
+    }
     state.engineUseMtp = saved.engineUseMtp === true;
   }
   // Apply toggles
@@ -84,6 +88,7 @@ async function saveGuiSettings() {
     autoStart: state.autoStart,
     startupEngine: state.startupEngine,
     engineContext: state.nextEngineContext ?? state.engineContext,
+    engineParallelRequests: state.engineParallelRequests,
     engineUseMtp: state.engineUseMtp,
     autoDownloadEngineUpdates: state.autoDownloadEngineUpdates,
   });
@@ -405,6 +410,7 @@ async function loadEngineModelSettings() {
     status.textContent = error.message;
   } finally {
     setEngineModelSettingsBusy(false);
+    renderEngineParallelSettings();
   }
 }
 
@@ -448,11 +454,30 @@ function renderEngineMtp() {
   control.setAttribute('aria-checked', String(state.engineUseMtp));
 }
 
+function renderEngineParallelSettings() {
+  const control = $('engineParallelRequests');
+  const bounds = engineModelSettings?.parallelRequests;
+  const supported = bounds?.type === 'integer' && Number.isInteger(bounds.min) && Number.isInteger(bounds.max)
+    && bounds.min >= 1 && bounds.min <= bounds.max && bounds.max <= 4;
+  control.disabled = !supported;
+  if (!supported) {
+    control.replaceChildren(new Option('1', '1'));
+    $('engineParallelHelp').textContent = 'Open an up-to-date Kasalix AI Engine to change the reply limit.';
+    return;
+  }
+  const choices = Array.from({ length: bounds.max - bounds.min + 1 }, (_, index) => String(bounds.min + index));
+  control.replaceChildren(...choices.map(value => new Option(value, value)));
+  control.value = choices.includes(String(state.engineParallelRequests)) ? String(state.engineParallelRequests)
+    : choices.includes(String(bounds.default)) ? String(bounds.default) : choices[0];
+  $('engineParallelHelp').textContent = 'Applies after active replies finish. Each additional slot uses more context memory.';
+}
+
 async function enterEngineView() {
   if (!engineModelSettings) void loadEngineModelSettings();
   $('enginePreference').value = state.startupEngine;
   $('engineContext').value = state.nextEngineContext ?? state.engineContext;
   $('engineAutoDownload').checked = state.autoDownloadEngineUpdates;
+  renderEngineParallelSettings();
   $('engineSessionStatus').textContent = `${engineName()} is selected for this session.`;
   const status = await API.getEngineStatus();
   engineCanInstall = status.canInstall === true;
@@ -555,11 +580,16 @@ $('engineInstall').onclick = async () => {
 $('engineSave').onclick = async () => {
   const context = $('engineContext');
   if (!context.reportValidity() || !context.value) return;
+  const parallel = $('engineParallelRequests');
+  const previousParallel = state.engineParallelRequests;
+  if (!parallel.disabled && parallel.value) state.engineParallelRequests = Number(parallel.value);
   state.startupEngine = $('enginePreference').value;
   state.nextEngineContext = Number(context.value);
   state.autoDownloadEngineUpdates = $('engineAutoDownload').checked;
   const result = await saveGuiSettings();
-  $('engineSaveStatus').textContent = result.success ? 'Saved for next startup' : result.error;
+  if (!result.success) state.engineParallelRequests = previousParallel;
+  $('engineSaveStatus').textContent = !result.success ? result.error
+    : previousParallel !== state.engineParallelRequests ? 'Saved. The reply limit applies on the next request.' : 'Saved for next startup';
 };
 
 async function runStartup() {
@@ -587,6 +617,14 @@ async function runStartup() {
   }
   state.engine = choice;
   document.body.dataset.engine = choice;
+  if (choice === 'kasalix') {
+    MODEL_DATABASE = [];
+    const catalog = $('ollama-tab-catalog');
+    $('engineCatalogHost').append(catalog, $('modelDetailModal'));
+    catalog.style.display = '';
+    $('catalogListHeading').textContent = 'Optimized GGUF models';
+    $('catalogSearchInput').placeholder = 'Search optimized GGUF models';
+  }
   refreshModePill();
   $('activeEngineLabel').textContent = engineName();
   $('engineCheckLabel').textContent = `Checking ${engineName()}…`;
@@ -1156,6 +1194,7 @@ const views = {
   apikeys: $('view-apikeys'),
   ollama: $('view-ollama'),
   kasalix: $('view-kasalix'),
+  'engine-catalog': $('view-engine-catalog'),
 };
 
 function switchView(name) {
@@ -1176,6 +1215,7 @@ function switchView(name) {
   if (name === 'apikeys') enterApiKeysView();
   if (name === 'ollama') enterOllamaView();
   if (name === 'kasalix') enterEngineView();
+  if (name === 'engine-catalog') void loadModelCatalog();
 }
 
 tabs.forEach((t) => t.addEventListener('click', () => switchView(t.dataset.view)));
@@ -2833,8 +2873,7 @@ const _iconEye = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" st
 const _iconDownload = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 let catalogDbVersion = 'local';
 let catalogDbSource = 'local';
-const CATALOG_URL = 'https://raw.githubusercontent.com/Kasikexe/Kasalix/main/model-catalog.json';
-const CATALOG_CACHE_KEY = 'kasalix_model_catalog';
+const CATALOG_BASE = 'https://raw.githubusercontent.com/Kasikexe/Kasalix/main/';
 const CATALOG_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
 
 function updateCatalogDbBadge() {
@@ -2850,64 +2889,97 @@ function updateCatalogDbBadge() {
   }
 }
 
-async function fetchModelCatalog(forceRefresh) {
-  if (!forceRefresh) {
-    try {
-      // Check cache first
-      const cached = localStorage.getItem(CATALOG_CACHE_KEY);
-      if (cached) {
-        const { timestamp, data } = JSON.parse(cached);
-        if (Date.now() - timestamp < CATALOG_CACHE_TTL && data?.models?.length) {
-          MODEL_DATABASE = data.models;
-          catalogDbVersion = data.version || 'local';
-          catalogDbSource = 'remote';
-          updateCatalogDbBadge();
-          return;
-        }
-      }
-    } catch {}
-  } else {
-    // Clear stale cache when force-refreshing
-    localStorage.removeItem(CATALOG_CACHE_KEY);
+function catalogHuggingFaceUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.origin === 'https://huggingface.co' && !url.username && !url.password) return url.href;
+  } catch {}
+  return null;
+}
+
+function catalogEntries(data, engine) {
+  if (!Array.isArray(data?.models)) return [];
+  if (engine === 'ollama') return data.engine === 'kasalix' ? [] : data.models;
+  if (data.engine !== 'kasalix') return [];
+  return data.models.filter(model => model?.optimized === true
+    && typeof model.name === 'string' && typeof model.family === 'string'
+    && typeof model.params === 'string' && typeof model.description === 'string'
+    && catalogHuggingFaceUrl(model.huggingFaceUrl)
+    && Array.isArray(model.modelIds) && model.modelIds.length && model.modelIds.every(id => typeof id === 'string')
+    && Array.isArray(model.quantizations) && model.quantizations.every(quant => typeof quant === 'string'));
+}
+
+async function fetchModelCatalog(engine, forceRefresh) {
+  const kasalix = engine === 'kasalix';
+  const cacheKey = kasalix ? 'kasalix_engine_model_catalog' : 'kasalix_model_catalog';
+  const file = kasalix ? 'kasalix-model-catalog.json' : 'model-catalog.json';
+  let cached;
+  try { cached = JSON.parse(localStorage.getItem(cacheKey)); } catch {}
+
+  if (!forceRefresh && cached && Date.now() - cached.timestamp < CATALOG_CACHE_TTL) {
+    const models = catalogEntries(cached.data, engine);
+    if (models.length) return { models, version: cached.data.version, source: 'remote' };
   }
 
   try {
-    // Add cache-buster to bypass CDN/proxy caches
-    const bustUrl = CATALOG_URL + '?t=' + Date.now();
-    const res = await fetch(bustUrl);
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.models?.length) {
-        MODEL_DATABASE = data.models;
-        catalogDbVersion = data.version || 'local';
-        catalogDbSource = 'remote';
-        // Cache for next time
-        localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ timestamp: Date.now(), data }));
+    const response = await fetch(CATALOG_BASE + file + '?t=' + Date.now(), { signal: AbortSignal.timeout(6000) });
+    if (response.ok) {
+      const data = await response.json();
+      const models = catalogEntries(data, engine);
+      if (models.length) {
+        try { localStorage.setItem(cacheKey, JSON.stringify({ timestamp: Date.now(), data })); } catch {}
+        return { models, version: data.version, source: 'remote' };
       }
     }
-  } catch {
-    // Offline or failed — keep using fallback/last cached version
-  }
-  updateCatalogDbBadge();
-}
+  } catch {}
 
-// Fetch catalog on load (non-blocking)
-fetchModelCatalog();
+  const models = catalogEntries(cached?.data, engine);
+  if (models.length) return { models, version: cached.data.version, source: 'remote' };
+  if (!kasalix) return { models: MODEL_DATABASE_FALLBACK, version: 'local', source: 'local' };
+  const fallback = await API.getEngineBundledCatalog();
+  return { models: catalogEntries(fallback, engine), version: fallback?.version, source: 'local' };
+}
 
 // ─── Installed models cache ──────────────────────────
 let installedModelNames = [];
+let catalogRefresh = 0;
+
+function isCatalogModelInstalled(model) {
+  if (state.engine === 'kasalix') return model.modelIds?.some(id => installedModelNames.includes(id)) ?? false;
+  return installedModelNames.some(name => name === model.name || name.startsWith(model.name + ':') || name.startsWith(model.name + '-'));
+}
 
 // ─── Model Catalog Functions ──────────────────────────
-async function loadModelCatalog() {
+async function loadModelCatalog(forceRefresh = false) {
+  const request = ++catalogRefresh;
+  const engine = state.engine;
+  const kasalix = engine === 'kasalix';
   const installedList = $('catalogInstalledList');
 
   // Load installed models
   if (installedList) {
     installedList.innerHTML = '<div class="catalog-loading">Loading installed models...</div>';
     try {
-      const models = await API.getInstalledModels();
+      const [catalog, models] = await Promise.all([
+        fetchModelCatalog(engine, forceRefresh),
+        kasalix ? API.getEngineInstalledModels() : API.getInstalledModels(),
+      ]);
+      if (request !== catalogRefresh || engine !== state.engine) return;
       const modelList = models?.models || [];
-      installedModelNames = modelList.map(m => m.name || m.model || '');
+      MODEL_DATABASE = catalog.models;
+      catalogDbVersion = catalog.version ?? 'local';
+      catalogDbSource = catalog.source;
+      installedModelNames = modelList.map(m => kasalix ? m.id : m.name || m.model || '');
+      updateCatalogDbBadge();
+      const query = $('catalogSearchInput').value;
+      if (query && document.activeElement === $('catalogSearchInput')) renderCatalogSuggestions(query);
+      if (kasalix) {
+        const status = $('engineCatalogStatus');
+        status.hidden = !models?.error;
+        status.textContent = models?.error || '';
+        renderEngineCatalog(installedList);
+        return;
+      }
 
       if (modelList.length === 0) {
         installedList.innerHTML = '<div class="catalog-loading">No models installed yet. Search above to find and pull models.</div>';
@@ -2939,10 +3011,38 @@ async function loadModelCatalog() {
         }).join('');
       }
     } catch (e) {
-      installedList.innerHTML = `<div class="catalog-loading">Failed to load: ${esc(String(e))}</div>`;
+      if (request === catalogRefresh && engine === state.engine) {
+        installedList.innerHTML = `<div class="catalog-loading">Failed to load: ${esc(String(e))}</div>`;
+      }
     }
   }
 
+}
+
+function renderEngineCatalog(list) {
+  list.replaceChildren();
+  if (!MODEL_DATABASE.length) {
+    list.innerHTML = '<div class="catalog-loading">The Kasalix Engine catalog is unavailable. Try refreshing.</div>';
+    return;
+  }
+  for (const model of MODEL_DATABASE) {
+    const installed = isCatalogModelInstalled(model);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'catalog-model-card' + (installed ? ' catalog-installed' : '');
+    button.innerHTML = `<span class="catalog-model-icon">${_iconBrain}</span>
+      <span class="catalog-model-info">
+        <span class="catalog-model-name">${esc(model.name)}</span>
+        <span class="catalog-model-meta">${[model.family, model.params, model.defaultQuant].filter(Boolean).map(esc).join(' · ')}</span>
+        <span class="catalog-model-badges">
+          ${model.thinking ? '<span class="catalog-badge catalog-badge-think">' + _iconBrain + ' Thinking</span>' : ''}
+          ${model.vision ? '<span class="catalog-badge catalog-badge-vision">' + _iconEye + ' Vision</span>' : ''}
+          ${installed ? '<span class="catalog-badge catalog-badge-installed">' + S_CHECK + ' Installed</span>' : ''}
+        </span>
+      </span>`;
+    button.onclick = () => showModelDetail(model.name);
+    list.append(button);
+  }
 }
 
 // ─── Search suggestions dropdown (browser-style) ──────
@@ -2992,8 +3092,9 @@ function renderCatalogSuggestions(query) {
       || (m.tools && 'tools tool calling'.includes(q))
       || (m.thinking && 'thinking reasoning'.includes(q))
       || (m.vision && 'vision image multimodal'.includes(q))
-      || (m.parallel !== false && 'parallel concurrent multiuser'.includes(q))
-      || (m.parallel === false && 'no parallel queue single user serial'.includes(q));
+      || (state.engine === 'kasalix' && m.quantizations.some(quant => quant.toLowerCase().includes(q)))
+      || (state.engine === 'ollama' && m.parallel !== false && 'parallel concurrent multiuser'.includes(q))
+      || (state.engine === 'ollama' && m.parallel === false && 'no parallel queue single user serial'.includes(q));
   });
   catalogSuggestState = { results, active: -1, query: query.trim() };
 
@@ -3009,7 +3110,7 @@ function renderCatalogSuggestions(query) {
     if (m.tools) b += '<span class="catalog-badge catalog-badge-tools" title="Tools">' + _iconWrench + '</span>';
     if (m.thinking) b += '<span class="catalog-badge catalog-badge-think" title="Thinking">' + _iconBrain + '</span>';
     if (m.vision) b += '<span class="catalog-badge catalog-badge-vision" title="Vision">' + _iconEye + '</span>';
-    b += m.parallel !== false
+    if (state.engine === 'ollama') b += m.parallel !== false
       ? '<span class="catalog-badge catalog-badge-par" title="Supports parallel requests"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span>'
       : '<span class="catalog-badge catalog-badge-nopar" title="No parallel — requests queue"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>';
     if (m.uncensored) b += '<span class="catalog-badge" style="background:rgba(239,68,68,0.12);color:#f87171;" title="Uncensored">' + _iconUnlock + '</span>';
@@ -3017,7 +3118,7 @@ function renderCatalogSuggestions(query) {
   };
 
   dd.innerHTML = results.map((m, i) => {
-    const isInst = installedModelNames.some(n => n === m.name || n.startsWith(m.name + ':') || n.startsWith(m.name + '-'));
+    const isInst = isCatalogModelInstalled(m);
     return '<div class="catalog-suggestion-item' + (i === catalogSuggestState.active ? ' catalog-suggestion-active' : '') + '" data-idx="' + i + '">' +
       '<div class="catalog-suggestion-icon">' + (m.uncensored ? _iconUnlock : _iconBrain) + '</div>' +
       '<div class="catalog-suggestion-info">' +
@@ -3039,12 +3140,57 @@ function renderCatalogSuggestions(query) {
   });
 }
 
+function showEngineCatalogDetail(model) {
+  $('detailModalName').textContent = model.name;
+  $('detailModalFamily').textContent = [model.family, model.params].filter(Boolean).join(' · ');
+  $('detailModalIcon').innerHTML = _iconBrain;
+  $('detailCapabilities').innerHTML = [
+    model.thinking ? '<div class="detail-cap-badge cap-yes">' + _iconBrain + ' Thinking</div>' : '',
+    model.vision ? '<div class="detail-cap-badge cap-yes">' + _iconEye + ' Vision with projector</div>' : '',
+    isCatalogModelInstalled(model) ? '<div class="detail-cap-badge cap-yes">' + S_CHECK + ' Installed</div>' : '',
+  ].join('');
+  $('detailDescription').innerHTML = `<div class="detail-section-title">About</div>
+    <p class="catalog-detail-copy">${esc(model.description)}</p>`;
+  $('detailQuantizations').innerHTML = `<div class="detail-section-title">Optimized quantizations</div>
+    <div class="detail-quant-grid">${model.quantizations.map(quant =>
+      `<span class="detail-quant-chip">${esc(quant)}${quant === model.defaultQuant ? ' · Recommended' : ''}</span>`).join('')}</div>
+    <ul class="catalog-gguf-files">${model.modelIds.map(id =>
+      `<li><code>${esc(id)}</code>${installedModelNames.includes(id) ? ' · Installed' : ''}</li>`).join('')}</ul>
+    <p class="catalog-detail-copy">Place the GGUF files in the Engine’s configured model folder.
+    ${model.modelIds.some(id => /-\d{5}-of-\d{5}\.gguf$/i.test(id)) ? 'Download every shard of the quantization you choose and keep the original filenames.' : ''}</p>`;
+  const projector = $('detailVariants');
+  projector.replaceChildren();
+  const projectorUrl = catalogHuggingFaceUrl(model.projector?.url);
+  if (projectorUrl && typeof model.projector.filename === 'string') {
+    projector.innerHTML = `<div class="detail-section-title">Optional vision projector</div>
+      <p class="catalog-detail-copy">Save the matching projector beside the GGUF as <code>${esc(model.projector.filename)}</code>.</p>`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-small btn-ghost catalog-projector-button';
+    button.textContent = 'Get vision projector';
+    button.onclick = () => API.openExternal(projectorUrl);
+    projector.append(button);
+  }
+  $('detailSizes').replaceChildren();
+  $('detailPullStatus').style.display = 'none';
+  const button = $('detailPullBtn');
+  button.innerHTML = _iconDownload + ' Download on Hugging Face';
+  button.disabled = false;
+  button.style.opacity = '1';
+  button.onclick = () => API.openExternal(catalogHuggingFaceUrl(model.huggingFaceUrl));
+  $('modelDetailModal').style.display = 'flex';
+}
+
 function showModelDetail(modelName) {
   const modal = $('modelDetailModal');
   if (!modal) return;
 
   // Find in database
   const dbEntry = MODEL_DATABASE.find(m => m.name === modelName);
+  if (state.engine === 'kasalix') {
+    if (dbEntry) showEngineCatalogDetail(dbEntry);
+    return;
+  }
   // Find in installed
   const isInstalled = installedModelNames.some(n => n === modelName || n.startsWith(modelName + ':') || n.startsWith(modelName + '-'));
 
@@ -3317,8 +3463,7 @@ document.addEventListener('click', (e) => {
 });
 
 $('catalogRefreshBtn')?.addEventListener('click', async () => {
-  await fetchModelCatalog(true);
-  loadModelCatalog();
+  await loadModelCatalog(true);
 });
 
 $('detailModalClose')?.addEventListener('click', closeModelDetail);

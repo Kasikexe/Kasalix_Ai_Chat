@@ -1,11 +1,14 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useChat } from '../hooks/useChat';
 import type { ModelReasoningChoice } from '../hooks/useModelReasoning';
 import { ChatWindow } from './ChatWindow';
-import { InputBar } from './InputBar';
+import { InputBar, moveInputDraft } from './InputBar';
 import { ModelReasoningControl } from './ModelReasoningControl';
 import { PluginMemory } from './PluginMemory';
-import type { LiveConversationRun, Message, OllamaModel, PluginMode, PromptCache } from '../types';
+import { WorkFiles } from './WorkFiles';
+import { api } from '../services/api';
+import { useToast } from '../hooks/useToast';
+import type { LiveConversationRun, Message, OllamaModel, PluginMode, PromptCache, WorkFile } from '../types';
 
 interface Props {
  pluginMode?: PluginMode | null;
@@ -30,16 +33,55 @@ interface Props {
  onConversationUpdate?: (id: string, updates: Partial<{ title: string }>) => void;
  /** Fired the moment a new chat's stream starts and the backend assigns its id. */
  onConversationStarted?: (id: string) => void;
+ onCreateWorkSession?: () => Promise<string>;
 }
 
 export function ChatView({
  initialMessages, conversationId, revision, liveRun, sessionPromptCache, model, isKasalix, chatModel, reasoning, userId, onMessageSent, onConversationCreated,
- searchQuery, onSearchChange, onSearchNext, onSearchPrev, onForkConversation, onConversationUpdate, onConversationStarted, pluginMode, pluginSelection,
+ searchQuery, onSearchChange, onSearchNext, onSearchPrev, onForkConversation, onConversationUpdate, onConversationStarted, pluginMode, pluginSelection, onCreateWorkSession,
 }: Props) {
+ const isWork = Boolean(onCreateWorkSession);
  const { selection, select } = reasoning;
  const { messages, isStreaming, isSettling, error, sendMessage, regenerate, editMessage, deleteMessage, stopGeneration, conversationId: convId, currentStage, liveDuration, liveTps, engineUsage } = useChat(
- model, userId, initialMessages, conversationId, 'chat', undefined, onConversationUpdate, false, false, undefined, undefined, undefined, undefined, onConversationStarted, undefined, undefined, undefined, undefined, pluginMode?.id, selection, isKasalix, { revision, liveRun }
+ model, userId, initialMessages, conversationId, isWork ? 'work' : 'chat', undefined, onConversationUpdate, false, false, undefined, undefined, undefined, undefined, onConversationStarted, undefined, undefined, undefined, undefined, pluginMode?.id, selection, isKasalix, { revision, liveRun }
  );
+ const [openedFile, setOpenedFile] = useState<WorkFile>();
+ const [uploads, setUploads] = useState<WorkFile[]>([]);
+ const [uploading, setUploading] = useState(false);
+ const uploadInProgress = useRef(false);
+ const toast = useToast();
+ const availableWorkFiles = useMemo(() => [...uploads, ...messages.flatMap(message => message.workFiles ?? [])], [uploads, messages]);
+ const draftKey = conversationId ?? (isWork ? 'new-work' : pluginMode?.id ?? 'new');
+
+ const uploadOfficeFiles = async (files: File[]) => {
+   if (!onCreateWorkSession || !files.length || uploadInProgress.current || isStreaming) return;
+   const valid = files.filter(file => /\.(pptx|docx|xlsx)$/i.test(file.name) && file.size > 0 && file.size <= 20 * 1024 * 1024);
+   if (valid.length !== files.length) toast.warning('Choose Office files up to 20 MB each.');
+   if (!valid.length) return;
+   uploadInProgress.current = true;
+   setUploading(true);
+   let sessionId = convId;
+   try {
+     sessionId ??= await onCreateWorkSession();
+     for (const input of valid) {
+       try {
+         const file = await api.uploadWorkFile(sessionId, input);
+         setUploads(previous => [...previous.filter(item => item.id !== file.id), file]);
+       } catch (error) {
+         toast.error(error instanceof Error ? error.message : `Could not attach ${input.name}.`);
+       }
+     }
+   } catch (error) {
+     toast.error(error instanceof Error ? error.message : 'Could not open a Work session.');
+   } finally {
+     if (sessionId && !convId) {
+       moveInputDraft(draftKey, sessionId);
+       onConversationStarted?.(sessionId);
+     }
+     uploadInProgress.current = false;
+     setUploading(false);
+   }
+ };
 
  // Multi-message selection state
  const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
@@ -111,6 +153,8 @@ export function ChatView({
 
  return (
  <>
+ {isWork && <WorkFiles conversationId={convId} revision={revision} recent={availableWorkFiles}
+ opened={openedFile} onOpen={setOpenedFile} onClose={() => setOpenedFile(undefined)} />}
  {/* Select mode toggle button */}
  {!isStreaming && messages.length > 0 && (
  <div className="flex items-center justify-end px-4 pt-1 pb-0 gap-2">
@@ -147,12 +191,15 @@ export function ChatView({
  selectedIndices={selectMode ? selectedIndices : undefined}
  onToggleSelect={selectMode ? handleToggleSelect : undefined}
  selectable={selectMode}
- onFork={selectMode ? undefined : handleFork}
+ onFork={selectMode || !onForkConversation ? undefined : handleFork}
+ onOpenWorkFile={isWork ? setOpenedFile : undefined}
  />
  {error && <p role="status" className="px-4 py-2 text-xs text-amber-300">{error}</p>}
  <InputBar
- onSend={handleSend} onStop={stopGeneration} isStreaming={isStreaming} disabled={isSettling}
- draftKey={conversationId ?? pluginMode?.id ?? 'new'}
+ onSend={handleSend} onStop={stopGeneration} isStreaming={isStreaming} disabled={isSettling || uploading || (isWork && !model)}
+ draftKey={draftKey}
+ onAttachOfficeFiles={isWork ? uploadOfficeFiles : undefined}
+ placeholder={isWork ? uploading ? 'Attaching files…' : !model ? 'Assign a local Chat model in the Server App' : 'Describe what you want to create or revise…' : undefined}
  toolbarEnd={chatModel.name && <ModelReasoningControl key={chatModel.name} model={chatModel} selection={selection} contextUsage={engineUsage?.contextUsage} usagePending={isKasalix && isStreaming} onChange={select} />}
  promptCache={isStreaming || isSettling ? engineUsage?.sessionPromptCache ?? sessionPromptCache : sessionPromptCache}
  usagePending={isKasalix && isStreaming}

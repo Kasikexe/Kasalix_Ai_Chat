@@ -1696,6 +1696,16 @@ button:focus-visible, .btn:focus-visible, .tab:focus-visible {
 body[data-engine="kasalix"] [data-view="ollama"],
 body[data-engine="kasalix"] [data-provider="ollama-cloud"],
 body[data-engine="kasalix"] #ollamaCard { display: none; }
+body:not([data-engine="kasalix"]) [data-provider="kasalix"] { display: none; }
+.engine-catalog-content { padding: 0 16px 16px; }
+.engine-catalog-content > .apikeys-hint { margin: 0 0 8px; }
+.engine-catalog-content button.catalog-model-card { width: 100%; text-align: left; color: var(--text); font: inherit; }
+.engine-catalog-content .catalog-model-name, .engine-catalog-content .catalog-model-meta { display: block; }
+.engine-catalog-content .catalog-search-wrap { flex: 1; }
+.catalog-detail-copy { color: var(--text); font-size: 13px; line-height: 1.5; margin: 0; }
+.catalog-gguf-files { list-style: none; margin: 8px 0; padding: 0; font-size: 12px; color: var(--text-dim); }
+.catalog-gguf-files code, .catalog-detail-copy code { overflow-wrap: anywhere; }
+.catalog-projector-button { margin-top: 6px; }
 
 /* ═══ Plugins ═══ */
 .docker-setup-banner {

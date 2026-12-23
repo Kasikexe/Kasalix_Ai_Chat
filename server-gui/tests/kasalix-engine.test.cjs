@@ -55,6 +55,20 @@ function releaseFiles(content, digest, url = releaseUrl) {
   ]);
 }
 
+test('list installed models without requiring the advanced settings endpoint', async (t) => {
+  const [engine] = await manager(t, new Map(), {
+    '/api/status': { apiVersion: 1, instanceId: 'test-engine' },
+    '/api/models': { models: [
+      { id: 'optimized.gguf', bytes: 42, supportsImages: true },
+      { id: 'incomplete.gguf', error: 'Missing shard' },
+    ] },
+  });
+  const result = await engine.getInstalledModels();
+  assert.equal(result.models.length, 1);
+  assert.equal(result.models[0].id, 'optimized.gguf');
+  await assert.rejects(engine.getModelSettings(), /Update Kasalix AI Engine/);
+});
+
 test('stage only a verified installer and reuse it for the same release', async (t) => {
   const content = 'a mocked installer';
   const digest = createHash('sha256').update(content).digest('hex');

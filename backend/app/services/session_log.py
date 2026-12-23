@@ -47,6 +47,10 @@ def tool_argument_summary(tool: str, args: dict[str, Any]) -> str:
         return " ".join(filter(None, (field("operation"), field("path") or field("url") or field("selector"))))
     if tool == "run_command":
         return field("command") or " ".join(filter(None, (field("operation"), field("process_id"))))
+    if tool == "create_work_file":
+        return field("title")
+    if tool in ("inspect_work_file", "edit_work_file"):
+        return field("sheet") or field("fileName")
     return field("path") or field("pattern") or field("query")
 
 

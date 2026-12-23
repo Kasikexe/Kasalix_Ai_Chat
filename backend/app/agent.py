@@ -354,6 +354,7 @@ async def stream_chat_with_retry(
                     on_metrics=(opts.get("callbacks") or {}).get("onMetrics"),
                     on_finish_reason=(lambda reason: round_meta.update(finishReason=reason)) if isinstance(round_meta, dict) else None,
                     on_tool_delta=on_progress,
+                    on_waiting_for_engine=on_progress,
                 )
             schemas = opts.get("toolSchemas")
             protocol = opts.get("protocolState") or {"mode": "native" if schemas else "text"}

@@ -4,8 +4,8 @@ import { ServerDownInline } from './ServerDownInline';
 import { StatusBanner } from './StatusBanner';
 import { PluginWelcome } from './PluginWelcome';
 import { useServerStatus } from '../hooks/useServerStatus';
-import type { Message as MessageType, PluginMode } from '../types';
-import { Search, X, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
+import type { Message as MessageType, PluginMode, WorkFile } from '../types';
+import { BriefcaseBusiness, FileSpreadsheet, FileText, Presentation, Search, X, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 
 interface Props {
  pluginMode?: PluginMode | null;
@@ -31,9 +31,10 @@ interface Props {
  selectable?: boolean;
  onFork?: (index: number) => void;
  onDeleteFile?: (filePath: string) => void;
+ onOpenWorkFile?: (file: WorkFile) => void;
 }
 
-export function ChatWindow({ messages, isStreaming, currentStage, liveDuration, liveTps, onEdit, onDelete, onRegenerate, onApplyCode, onApplyEdit, onApplyAll, onDeleteFile, searchQuery, onSearchQueryChange, searchMatches, activeSearchMatch, onSearchNext, onSearchPrev, selectedIndices, onToggleSelect, selectable, onFork, pluginMode, onPluginSend }: Props) {
+export function ChatWindow({ messages, isStreaming, currentStage, liveDuration, liveTps, onEdit, onDelete, onRegenerate, onApplyCode, onApplyEdit, onApplyAll, onDeleteFile, searchQuery, onSearchQueryChange, searchMatches, activeSearchMatch, onSearchNext, onSearchPrev, selectedIndices, onToggleSelect, selectable, onFork, pluginMode, onPluginSend, onOpenWorkFile }: Props) {
  const { online, modelsReady, availableModels } = useServerStatus();
  const containerRef = useRef<HTMLDivElement>(null);
  const bottomRef = useRef<HTMLDivElement>(null);
@@ -163,6 +164,17 @@ export function ChatWindow({ messages, isStreaming, currentStage, liveDuration, 
  />
  ) : pluginMode ? (
  <PluginWelcome mode={pluginMode} onSend={onPluginSend} />
+ ) : onOpenWorkFile ? (
+ <div className="flex h-full flex-col items-center justify-center px-5 text-center">
+   <div className="mb-4 rounded-xl border border-teal-900 bg-teal-950/50 p-3.5 text-teal-200"><BriefcaseBusiness size={29} /></div>
+   <h2 className="mb-2 text-2xl font-semibold text-slate-100">What are you working on?</h2>
+   <p className="max-w-md text-sm text-slate-400">Describe what you need or attach an Office file to revise.</p>
+   <div className="mt-5 flex flex-wrap justify-center gap-2 text-xs text-slate-300">
+     <span className="flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1.5"><Presentation size={14} className="text-teal-300" /> Presentations</span>
+     <span className="flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1.5"><FileText size={14} className="text-teal-300" /> Documents</span>
+     <span className="flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1.5"><FileSpreadsheet size={14} className="text-teal-300" /> Spreadsheets</span>
+   </div>
+ </div>
  ) : (
  <div className="h-full flex flex-col items-center justify-center px-4 text-center">
  <div className="w-16 h-16 rounded-lg bg-[#1a3a33] flex items-center justify-center mb-4">
@@ -216,6 +228,17 @@ export function ChatWindow({ messages, isStreaming, currentStage, liveDuration, 
  selectable={selectable}
  onFork={onFork}
  />
+ {onOpenWorkFile && msg.workFiles?.length ? (
+ <div className="ml-12 flex flex-wrap gap-2 px-2 pb-3">
+   {msg.workFiles.map(file => {
+     const Icon = file.format === 'pptx' ? Presentation : file.format === 'xlsx' ? FileSpreadsheet : FileText;
+     return <button type="button" key={file.id} onClick={() => onOpenWorkFile(file)} title={file.name}
+       className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-teal-900 bg-teal-950/40 px-2.5 py-1.5 text-xs text-teal-100 hover:bg-teal-900/50">
+       <Icon size={14} className="shrink-0 text-teal-300" /><span className="truncate">{file.name}</span>
+     </button>;
+   })}
+ </div>
+ ) : null}
  </div>
  );
  })}

@@ -32,7 +32,7 @@ def _storage_file() -> str:
 def _migrate(conv: dict[str, Any]) -> Conversation | None:
     # The video editor mode was removed — drop any leftover editor conversations
     mode = conv.get("mode")
-    if mode and mode not in ("chat", "agent"):
+    if mode and mode not in ("chat", "agent", "work"):
         return None
     conv.setdefault("mode", "chat")
     conv.setdefault("workspacePath", None)
@@ -142,12 +142,12 @@ async def create_conversation(
     now = time.time() * 1000
     conv: Conversation = {
         "id": generate_id(),
-        "title": title or ("New Agent Session" if mode == "agent" else "New Chat"),
+        "title": title or {"agent": "New Agent Session", "work": "New Work Session"}.get(mode, "New Chat"),
         "messages": [],
         "model": model,
         "ownerId": owner_id,
         "mode": mode,  # type: ignore[typeddict-unknown-key]
-        "workspacePath": workspace_path,
+        "workspacePath": None if mode == "work" else workspace_path,
         "agentState": None,
         "createdAt": now,
         "updatedAt": now,
@@ -203,7 +203,7 @@ async def add_message(conversation_id: str, owner_id: str, message: Message, *, 
     conv["updatedAt"] = time.time() * 1000
 
     if (
-        conv.get("title") in ("New Chat", "New Agent Session")
+        conv.get("title") in ("New Chat", "New Agent Session", "New Work Session")
         and message.get("role") == "user"
         and len(conv["messages"]) == 1
     ):

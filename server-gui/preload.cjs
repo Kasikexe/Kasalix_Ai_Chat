@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('serverAPI', {
   isPortOpen: (port) => ipcRenderer.invoke('server-is-port-open', port),
   selectEngine: (engine) => ipcRenderer.invoke('engine-select', engine),
   getEngineStatus: () => ipcRenderer.invoke('engine-status'),
+  getEngineInstalledModels: () => ipcRenderer.invoke('engine-installed-models'),
+  getEngineBundledCatalog: () => ipcRenderer.invoke('engine-bundled-catalog'),
   getEngineModelSettings: () => ipcRenderer.invoke('engine-model-settings'),
   saveEngineModelSettings: (model, settings) => ipcRenderer.invoke('engine-save-model-settings', model, settings),
   getEngineRelease: () => ipcRenderer.invoke('engine-release'),

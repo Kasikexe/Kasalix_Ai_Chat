@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "engine": "kasalix",
+  "description": "Selected GGUF models and quantizations optimized for Kasalix AI Engine.",
+  "models": [
+    {
+      "name": "Qwen4 35B A3B",
+      "family": "Qwen 4",
+      "params": "35B (3B active)",
+      "parallel": false,
+      "thinking": true,
+      "vision": true,
+      "optimized": true,
+      "quantizations": ["UD-Q4_K_S"],
+      "defaultQuant": "UD-Q4_K_S",
+      "modelIds": ["Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"],
+      "huggingFaceUrl": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+      "projector": {
+        "filename": "mmproj-Qwen4-35B-A3B-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf"
+      },
+      "description": "A general-purpose mixture-of-experts model with adjustable reasoning levels and optional image input."
+    },
+    {
+      "name": "Inkling 2 Mini",
+      "family": "Inkling 2",
+      "params": "26.2B",
+      "parallel": false,
+      "thinking": true,
+      "vision": true,
+      "optimized": true,
+      "quantizations": ["UD-Q4_K_M"],
+      "defaultQuant": "UD-Q4_K_M",
+      "modelIds": ["Inkling-2-Mini-UD-Q4_K_M.gguf"],
+      "huggingFaceUrl": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
+      "projector": {
+        "filename": "mmproj-Inkling-2-Mini-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/mmproj-F16.gguf"
+      },
+      "description": "A multilingual reasoning model for conversation, coding, and visual tasks."
+    },
+    {
+      "name": "MiniCPM-V 4.7 35B A3B",
+      "family": "MiniCPM-V",
+      "params": "35B (3B active)",
+      "parallel": false,
+      "thinking": true,
+      "vision": true,
+      "optimized": true,
+      "quantizations": ["Q4_K_M", "Q8_0"],
+      "defaultQuant": "Q4_K_M",
+      "modelIds": ["MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf", "MiniCPM-V-4_7-35B-A3B-Q8_0.gguf"],
+      "huggingFaceUrl": "https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf",
+      "projector": {
+        "filename": "mmproj-model-f16.gguf",
+        "url": "https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf/blob/main/mmproj-model-f16.gguf"
+      },
+      "description": "A vision-language model for screenshots, documents, and other visual inputs."
+    },
+    {
+      "name": "Ornith 1.5 122B",
+      "family": "Ornith 1.5",
+      "params": "122B",
+      "parallel": false,
+      "thinking": true,
+      "vision": true,
+      "optimized": true,
+      "quantizations": ["UD-Q4_K_XL"],
+      "defaultQuant": "UD-Q4_K_XL",
+      "modelIds": ["Ornith-1.5-122B-UD-Q4_K_XL-00001-of-00003.gguf"],
+      "huggingFaceUrl": "https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF",
+      "projector": {
+        "filename": "mmproj-Ornith-1.5-122B-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/blob/main/mmproj-F16.gguf"
+      },
+      "description": "A large mixture-of-experts model for reasoning with an optional vision projector."
+    },
+    {
+      "name": "Qwen3.8 Flash Next",
+      "family": "Qwen 3.8",
+      "params": "177B",
+      "parallel": false,
+      "thinking": true,
+      "vision": true,
+      "optimized": true,
+      "quantizations": ["UD-IQ4_XS"],
+      "defaultQuant": "UD-IQ4_XS",
+      "modelIds": ["Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"],
+      "huggingFaceUrl": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF",
+      "projector": {
+        "filename": "mmproj-Qwen3.8-Flash-Next-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/mmproj-F16.gguf"
+      },
+      "description": "The Flash Next model with the Engine's tuned 4-bit profile and selectable reasoning levels."
+    }
+  ]
+}

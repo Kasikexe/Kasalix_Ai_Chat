@@ -242,7 +242,7 @@ export function useChat(
   isKasalix = false,
   sync?: { revision?: number; liveRun?: LiveConversationRun | null },
 ) {
-  const key = conversationKey(userId, initialConversationId ?? (pluginModeId ? `new:${pluginModeId}` : 'new'));
+  const key = conversationKey(userId, initialConversationId ?? (mode === 'work' ? 'new-mode:work' : pluginModeId ? `new:${pluginModeId}` : 'new'));
   ensureLiveTimer();
 
   const makeHandlers = (): StreamHandlers => ({
@@ -310,7 +310,7 @@ export function useChat(
     const messagesToSend = (() => {
       const msgs = e.messages.slice(0, -1).filter((m) => m.role !== 'activity')
         .map(({ role, content }) => ({ role, content }));
-      const sp = loadSystemPrompt();
+      const sp = mode === 'work' ? null : loadSystemPrompt();
       if (!sp) return msgs;
       // Check if a system message with this exact content is already present
       const alreadyHasSystem = msgs.some((m) => m.role === 'system' && m.content === sp);
@@ -399,6 +399,14 @@ export function useChat(
           },
           onNarration: (text) => appendTimelineText('narration', text),
           onNotice: (text) => appendTimelineText('notice', text),
+          onWorkFile: (file) => {
+            let index = e.messages.length - 1;
+            while (index >= 0 && e.messages[index].role !== 'assistant') index--;
+            if (index < 0) return;
+            e.messages = e.messages.map((message, i) => i === index
+              ? { ...message, workFiles: [...(message.workFiles ?? []), file] } : message);
+            notify(e);
+          },
           onConversationId: (id) => {
             const firstAssignment = !e.conversationId;
             e.conversationId = id;
@@ -549,7 +557,7 @@ export function useChat(
             }
 
             // Auto-title: if this is the first response and autoTitle is enabled
-            if (settings.autoTitle && currentConvId) {
+            if (mode !== 'work' && settings.autoTitle && currentConvId) {
               const lastMsg = e.messages[e.messages.length - 1];
               const hasContent = lastMsg && lastMsg.role === 'assistant' && lastMsg.content.length > 0;
               if (hasContent && e.messages.length <= 3) {
@@ -585,6 +593,8 @@ export function useChat(
               ? call.args.command
               : typeof call.args?.query === 'string'
               ? call.args.query
+              : mode === 'work' && typeof call.args?.title === 'string'
+              ? call.args.title
               : '';
             // Search backwards for the LAST assistant message (not the first)
             let assistantIdx = -1;
@@ -672,7 +682,7 @@ export function useChat(
             // model error (e.g. "does not support tools") claimed the cloud
             // provider was unavailable and that we were falling back to local
             // models — while already running local models.
-            if (/cloud|api[ _-]?key|authentication|unauthorized|ollama\.com|getaddrinfo/i.test(err)) {
+            if (mode !== 'work' && /cloud|api[ _-]?key|authentication|unauthorized|ollama\.com|getaddrinfo/i.test(err)) {
               import('./useToast').then(({ useToast }) => {
                 window.dispatchEvent(new CustomEvent('cloud-unavailable'));
               }).catch(() => {});
@@ -721,7 +731,7 @@ export function useChat(
   const externalDuration = useLiveRunDuration(externalRun);
   const visibleMessages = useMemo<Message[]>(() => externalRun ? [...entry.messages, {
     role: 'assistant', content: externalRun.content, thinking: externalRun.thinking, timeline: externalRun.timeline,
-    thinkingActive: externalRun.thinkingActive,
+    thinkingActive: externalRun.thinkingActive, workFiles: externalRun.workFiles,
   }] : entry.messages, [entry.messages, externalRun]);
 
   const sendMessage = useCallback(

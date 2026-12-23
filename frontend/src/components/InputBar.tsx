@@ -19,6 +19,8 @@ interface Props {
   usagePending?: boolean;
   /** Key identifying which conversation this draft belongs to (survives remounts). */
   draftKey?: string;
+  onAttachOfficeFiles?: (files: File[]) => void;
+  placeholder?: string;
 }
 
 // Per-conversation draft cache — keeps the text you were typing (and any
@@ -26,9 +28,15 @@ interface Props {
 // re-attach, etc.) instead of silently wiping it.
 const draftCache = new Map<string, { value: string; image: string | null }>();
 
+export function moveInputDraft(from: string, to: string) {
+  const draft = draftCache.get(from);
+  if (draft) draftCache.set(to, draft);
+  draftCache.delete(from);
+}
+
 const cachePercent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
 
-export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnabled, onPlanningToggle, planMode, onPlanModeChange, toolPermission, onToolPermissionChange, toolbarEnd, promptCache, usagePending, draftKey }: Props) {
+export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnabled, onPlanningToggle, planMode, onPlanModeChange, toolPermission, onToolPermissionChange, toolbarEnd, promptCache, usagePending, draftKey, onAttachOfficeFiles, placeholder }: Props) {
   const [value, setValue] = useState(() => (draftKey ? draftCache.get(draftKey)?.value ?? '' : ''));
   const [image, setImage] = useState<string | null>(() => (draftKey ? draftCache.get(draftKey)?.image ?? null : null));
 
@@ -102,6 +110,11 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
   };
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (onAttachOfficeFiles) {
+      onAttachOfficeFiles(Array.from(e.target.files ?? []));
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (file) attachFile(file);
   };
@@ -110,6 +123,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
   // screenshot, a browser image) — the fastest way in, and there was no
   // paste path before.
   const handlePaste = (e: React.ClipboardEvent) => {
+    if (onAttachOfficeFiles) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -144,7 +158,9 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
 
-    attachFile(files[0], 'Image attached');
+    if (onAttachOfficeFiles) {
+      if (!disabled && !isStreaming) onAttachOfficeFiles(Array.from(files));
+    } else attachFile(files[0], 'Image attached');
   };
 
   const submit = () => {
@@ -232,7 +248,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
       {isDragOver && (
         <div className="absolute inset-0 z-50 flex items-center justify-center pointer-events-none">
           <div className="bg-[#0e1a28] border-2 border-dashed border-[#5b7fa6] rounded-lg px-8 py-6">
-            <p className="text-blue-200 text-sm font-medium">Drop image to attach</p>
+            <p className="text-blue-200 text-sm font-medium">{onAttachOfficeFiles ? 'Drop Office files to attach' : 'Drop image to attach'}</p>
           </div>
         </div>
       )}
@@ -325,15 +341,16 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
           <input
             ref={fileRef}
             type="file"
-            accept="image/*"
+            accept={onAttachOfficeFiles ? '.pptx,.docx,.xlsx' : 'image/*'}
+            multiple={Boolean(onAttachOfficeFiles)}
             onChange={handleFile}
             className="hidden"
           />
           <button
             onClick={() => fileRef.current?.click()}
-            disabled={disabled}
+            disabled={disabled || (Boolean(onAttachOfficeFiles) && isStreaming)}
             className="flex-shrink-0 p-1.5 hover:bg-gray-700 disabled:opacity-50 rounded-lg text-gray-400"
-            title="Attach image (or paste one with Ctrl+V)"
+            title={onAttachOfficeFiles ? 'Attach Office files' : 'Attach image (or paste one with Ctrl+V)'}
           >
             <Paperclip size={16} />
           </button>
@@ -349,7 +366,7 @@ export function InputBar({ onSend, onStop, isStreaming, disabled, planningEnable
                 ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
               }, 300);
             }}
-            placeholder={disabled ? 'Select a model first...' : 'Send a message, attach or paste an image...'}
+            placeholder={placeholder ?? (disabled ? 'Select a model first...' : 'Send a message, attach or paste an image...')}
             rows={1}
             disabled={disabled}
             className="flex-1 min-w-0 bg-transparent text-white placeholder-gray-500 resize-none outline-none px-1.5 py-1.5 max-h-[200px] overflow-y-auto text-sm md:text-base"
